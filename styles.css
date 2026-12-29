@@ -1,0 +1,33 @@
+/* 中文格式统一排版 · 可选的渲染层排版样式（仅在插件设置开启时生效） */
+
+.format-master-styles .markdown-preview-view {
+  --p-spacing: var(--fm-p-spacing, 1.15em);
+  --line-height-normal: var(--fm-line-height, 1.75);
+}
+
+.format-master-styles .markdown-preview-view p,
+.format-master-styles .markdown-preview-view li {
+  line-height: var(--fm-line-height, 1.75);
+}
+
+.format-master-styles.format-master-indent .markdown-preview-view .markdown-preview-section > div > p {
+  text-indent: 2em;
+}
+
+.format-master-status {
+  cursor: pointer;
+  opacity: 0.75;
+  padding: 0 6px;
+}
+
+.format-master-status:hover {
+  opacity: 1;
+}
+
+/* 完结分隔符：打印 / 导出 PDF 时在水平线后强制分页（仅在设置开启时生效） */
+@media print {
+  .format-master-print-break .markdown-preview-view hr {
+    break-after: page;
+    page-break-after: always;
+  }
+}

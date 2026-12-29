@@ -1,0 +1,979 @@
+/*
+ * formatters.js —— 中文格式统一排版插件的纯文本格式化引擎
+ *
+ * 设计要点（相对于停更的「增强编辑」的改进）：
+ * 1. 所有规则前先做「片段保护」：YAML frontmatter、围栏代码块、块公式、
+ *    Obsidian 注释、行内代码、行内公式、Wiki/普通链接与图片一律替换为
+ *    私有区占位符，处理完毕再还原。彻底解决老插件和正则「不认代码块」的问题。
+ * 2. 全部规则都是纯函数，可脱离 Obsidian 单独测试，天然幂等、可重复执行。
+ * 3. 一键规范化按安全顺序串行执行：先修断行，再统一标记，最后处理空行与间距。
+ */
+
+'use strict';
+
+const TOKEN_OPEN = '\uE000';
+const TOKEN_CLOSE = '\uE001';
+// B = 块级片段（占整行），I = 行内片段
+const TOKEN_RE = /\uE000([BI])(\d+)\uE001/g;
+const BLOCK_TOKEN_LINE_RE = /^[ \t]*\uE000B\d+\uE001[ \t]*$/;
+
+const CJK = '\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff';
+const CJK_CHAR = new RegExp('[' + CJK + ']');
+const WIDE_CHAR = /[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]/;
+
+const DEFAULT_SETTINGS = {
+  // 一键规范化启用的规则
+  rules: {
+    mergeBrokenParagraphs: true,
+    fixBrokenSyntax: true,
+    normalizeBulletList: true,
+    normalizeOrderedList: true,
+    fixHeadingSpace: true,
+    fixHeadingIncrement: true,
+    alignTableColumns: true,
+    convertEnglishPunctuation: false,
+    spaceCjkLatin: true,
+    removeSpaceAroundCjkPunct: true,
+    trimTrailingSpaces: true,
+    collapseBlankLines: true,
+    blankLinesAroundBlocks: true,
+    ensureFinalNewline: true,
+    detectChapterHeadings: false, // 结构识别较激进，默认仅手动命令调用，可在设置纳入一键
+    insertEndMarkSeparator: false // 同上，按需手动或设置开启
+  },
+  bulletStyle: '-',          // '-' | '*' | '+'
+  maxConsecutiveBlankLines: 1,
+  spaceAroundNumbers: true,  // 中英间隔是否包含数字
+  keepHardLineBreaks: false, // 行尾两个空格的硬换行是否保留
+  chapterUpperLevel: 1,      // 第一个「第X回/一、」之前内容提升为上一级标题的级别
+  chapterLowerLevel: 2,      // 「第X回/章/节」「一、」识别为下一级标题的级别
+  chapterAutoLevel: false,   // 依据已有标题层级自动决定上下级
+  chapterNumberAsHeading: true, // 同时把「一、」「1、」等数字+顿号行识别为标题
+  endMarkers: '完,全文完,本章完,本回完,完结,终,完畢,The End', // 命中即插入分页分隔符的完结标记
+  endSeparator: '---',       // 分页分隔符（可设为 --- / *** / ___ 等）
+  endSeparatorPrintBreak: false, // 打印/导出时是否让分隔符强制分页
+  endSeparatorSkipLast: true,    // 文末最后一个完结标记后不再插分隔符
+  paragraphSpacing: '1.15em',
+  lineHeight: '1.75',
+  firstLineIndent: false,
+  applyStyles: false,
+  backupBeforeFormat: false,
+  showStatusBar: true,
+  // 自动分段（章回识别 / 完结分页）：免费额度与超额软锁
+  autoSegmentUsage: 0,          // 已成功执行自动分段的次数
+  autoSegmentLimit: 100,        // 免费额度
+  autoSegmentPaywallEnabled: true, // 达到额度后是否弹出付费确认（软锁）
+  autoSegmentSponsorUrl: '',    // 付费 / 赞助链接（可选，显示在提示弹窗中）
+  autoSegmentMessage: ''        // 自定义付费提示文案（可选）
+};
+
+/** 属于「自动分段」、受免费额度约束的规则 */
+const AUTO_SEGMENT_RULES = ['detectChapterHeadings', 'insertEndMarkSeparator'];
+
+function isAutoSegmentRule(name) {
+  return AUTO_SEGMENT_RULES.includes(name);
+}
+
+/** 是否已用尽免费额度且开启了软锁 */
+function needsPaymentGate(settings) {
+  const cfg = mergeSettings(settings);
+  return !!cfg.autoSegmentPaywallEnabled && (Number(cfg.autoSegmentUsage) || 0) >= (Number(cfg.autoSegmentLimit) || 0);
+}
+
+function mergeSettings(overrides) {
+  const s = Object.assign({}, DEFAULT_SETTINGS, overrides || {});
+  s.rules = Object.assign({}, DEFAULT_SETTINGS.rules, (overrides && overrides.rules) || {});
+  return s;
+}
+
+/* ============================================================
+ * 一、片段保护
+ * ============================================================ */
+
+const BOM = '\uFEFF';
+
+function detectLineEnding(text) {
+  if (text.includes('\r\n')) return '\r\n';
+  if (text.includes('\r')) return '\r';
+  return '\n';
+}
+
+function normalizeLineEndings(text) {
+  return text.replace(/\r\n?/g, '\n');
+}
+
+function restoreLineEndings(text, eol) {
+  return eol === '\n' ? text : text.replace(/\n/g, eol);
+}
+
+/**
+ * 公开入口统一处理 BOM 与 CRLF：规则内部始终使用 LF，
+ * 结束后再按原文件的换行风格写回，避免 Windows 下代码围栏闭合失败。
+ */
+function withCleanLineEndings(text, fn) {
+  const hasBom = text.charCodeAt(0) === 0xfeff;
+  const eol = detectLineEnding(text);
+  const source = normalizeLineEndings(hasBom ? text.slice(1) : text);
+  const out = fn(source);
+  if (typeof out === 'string') {
+    const restored = restoreLineEndings(out, eol);
+    return hasBom ? BOM + restored : restored;
+  }
+  if (out && typeof out.text === 'string') {
+    const restored = restoreLineEndings(out.text, eol);
+    out.text = hasBom ? BOM + restored : restored;
+  }
+  return out;
+}
+
+function protectFragments(text) {
+  let counter = 0;
+  const map = new Map();
+  const kinds = new Map();
+  const add = (content, type, kind) => {
+    const token = TOKEN_OPEN + type + (counter++) + TOKEN_CLOSE;
+    map.set(token, content);
+    kinds.set(token, kind);
+    return token;
+  };
+  // 支持嵌套占位符（例如注释里含链接或链接 URL 里含 %%）：反复还原直到稳定
+  const restore = (s) => {
+    let out = s;
+    for (let depth = 0; depth < 20; depth++) {
+      const next = out.replace(TOKEN_RE, (m) => (map.has(m) ? map.get(m) : m));
+      if (next === out) return out;
+      out = next;
+    }
+    return out;
+  };
+
+  // 1) YAML frontmatter（仅文档开头）
+  let work = text;
+  work = work.replace(/^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?=\r?\n|$)/, (m) => add(m, 'B', 'frontmatter'));
+
+  // 2) 围栏代码块与块级公式：逐行扫描，成对闭合
+  const lines = work.split('\n');
+  const out = [];
+  let fence = null; // { ch, len }
+  let mathBlock = false;
+  let buffer = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (fence) {
+      buffer.push(line);
+      const close = new RegExp('^[ \\t]{0,3}' + fence.ch + '{' + fence.len + ',}[ \\t]*$');
+      if (close.test(line)) {
+        out.push(add(buffer.join('\n'), 'B', 'fence'));
+        fence = null;
+        buffer = [];
+      }
+      continue;
+    }
+    if (mathBlock) {
+      buffer.push(line);
+      if (line.trim() === '$$' || /\$\$[ \t]*$/.test(line)) {
+        out.push(add(buffer.join('\n'), 'B', 'mathblock'));
+        mathBlock = false;
+        buffer = [];
+      }
+      continue;
+    }
+    const fm = line.match(/^[ \t]{0,3}(`{3,}|~{3,})/);
+    if (fm) {
+      fence = { ch: fm[1][0], len: fm[1].length };
+      buffer = [line];
+      continue;
+    }
+    // 单行块公式 $$...$$（整行）
+    if (/^[ \t]*\$\$[\s\S]*\$\$[ \t]*$/.test(line)) {
+      out.push(add(line, 'B', 'mathblock'));
+      continue;
+    }
+    // 多行块公式：以 $$ 开头的一行（可以只有 $$）
+    if (/^[ \t]*\$\$/.test(line)) {
+      mathBlock = true;
+      buffer = [line];
+      continue;
+    }
+    out.push(line);
+  }
+  if (fence || mathBlock) {
+    // 未闭合的代码块 / 公式块到文末：末尾换行是文件结尾而非内容，去掉以保证重复执行幂等
+    if (buffer.length > 1 && buffer[buffer.length - 1] === '') buffer.pop();
+    out.push(add(buffer.join('\n'), 'B', fence ? 'fence' : 'mathblock'));
+  }
+  work = out.join('\n');
+
+  // 3) 行内片段：图片 / 链接 / Wiki 链接 / 行内代码 / 行内公式 / 自动链接 / HTML 标签 / 裸 URL
+  const inlineRe = /!\[\[[^\]\n]+\]\]|!\[[^\]\n]*\]\([^)\n]+\)|\[\[[^\]\n]+\]\]|\[[^\]\n]*\]\([^)\n]+\)|(?<![\\`])(`+)(?!`)([^\n]*?)(?<!`)\1(?!`)|\$\$(?!\$)[^$\n]*?\$\$|(?<![\\$])\$(?!\$)(?=\S)[^$\n]*?(?<=\S)\$(?!\$)|<(?:https?|mailto|ftp)[^>\s]+>|<\/?[A-Za-z][^>\n]*>|\b(?:https?:\/\/|www\.)[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi;
+  work = work.replace(inlineRe, (m) => {
+    let kind = 'url';
+    if (m.startsWith('![[')) kind = 'embed';
+    else if (m.startsWith('![')) kind = 'image';
+    else if (m.startsWith('[[')) kind = 'wikilink';
+    else if (m.startsWith('[')) kind = 'link';
+    else if (m.startsWith('`')) kind = 'inlinecode';
+    else if (m.startsWith('$')) kind = 'inlinemath';
+    else if (m.startsWith('<')) kind = /^<(?:https?|mailto|ftp)/i.test(m) ? 'autolink' : 'htmltag';
+    else if (/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(m)) kind = 'email';
+    return add(m, 'I', kind);
+  });
+
+  // 4) Obsidian 注释 %%...%% 与 HTML 注释 <!--...-->
+  // 放在行内片段之后：代码、链接里的 %% 先被保护，不会与注释跨段配对。
+  work = work.replace(/%%[\s\S]*?%%/g, (m) => add(m, 'I', 'comment'));
+  work = work.replace(/<!--[\s\S]*?-->/g, (m) => add(m, 'I', 'htmlcomment'));
+
+  return { text: work, restore, map, kinds };
+}
+
+/* ============================================================
+ * 二、基础工具
+ * ============================================================ */
+
+const SENTENCE_END = /[。！？；：.!?;:)\]】》」』”’]$/;
+const SENTENCE_PUNCT_END_RE = /[。；，！？,;.!?](?:[ \t]*)$/;
+const THEMATIC_BREAK_RE = /^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const STRUCTURAL_LINE = /^\s*(?:#{1,6}(?:[ \t]|$)|>|[-*+]\s+|\d+[.)]\s+|\||\uE000B\d+\uE001)/;
+
+function isStructural(line) {
+  return STRUCTURAL_LINE.test(line) || THEMATIC_BREAK_RE.test(line) || BLOCK_TOKEN_LINE_RE.test(line) || line.trim() === '';
+}
+
+function visualWidth(str, map) {
+  const real = str.replace(TOKEN_RE, (m) => (map.has(m) ? map.get(m) : ''));
+  let width = 0;
+  for (const ch of real.replace(/\\(.)/g, '$1')) {
+    if (ch === '\n' || ch === '\r') continue;
+    width += WIDE_CHAR.test(ch) ? 2 : 1;
+  }
+  return width;
+}
+
+function padCell(content, width, align, map) {
+  const w = visualWidth(content, map);
+  const diff = Math.max(0, width - w);
+  if (align === 'right') return ' '.repeat(diff) + content;
+  if (align === 'center') {
+    const left = Math.floor(diff / 2);
+    return ' '.repeat(left) + content + ' '.repeat(diff - left);
+  }
+  return content + ' '.repeat(diff);
+}
+
+/* ============================================================
+ * 三、逐条规则（输入输出均为「已保护」文本）
+ * ============================================================ */
+
+/** 修复 PDF / 网页复制来的意外断行；空行分隔的段落不被合并 */
+function mergeBrokenParagraphs(protectedText, cfg) {
+  const endMarks = parseEndMarkers(cfg && cfg.endMarkers);
+  const isEndMarkLine = (l) => endMarks.has(endMarkCore(l));
+  const blocks = protectedText.split(/(\n{2,})/);
+  const result = [];
+  for (let i = 0; i < blocks.length; i++) {
+    if (/^\n{2,}$/.test(blocks[i])) {
+      result.push(blocks[i]);
+      continue;
+    }
+    const lines = blocks[i].split('\n');
+    const merged = [];
+    for (let j = 0; j < lines.length; j++) {
+      const line = lines[j];
+      const prev = merged.length ? merged[merged.length - 1] : null;
+      const canContinue =
+        prev !== null &&
+        prev.trim() !== '' &&
+        !SENTENCE_END.test(prev.trim()) &&
+        !isStructural(line) &&
+        !isStructural(prev) &&
+        !isEndMarkLine(line) &&
+        !isEndMarkLine(prev) &&
+        !/\s$/.test(prev);
+      if (canContinue) {
+        const a = prev.slice(-1);
+        const b = line.slice(0, 1);
+        const joinSpace = /[A-Za-z0-9]/.test(a) && /[A-Za-z0-9]/.test(b) ? ' ' : '';
+        merged[merged.length - 1] = prev + joinSpace + line.trimStart();
+      } else {
+        merged.push(line);
+      }
+    }
+    result.push(merged.join('\n'));
+  }
+  return result.join('');
+}
+
+/** 修复常见错误语法：1。列表、误用的【】() 链接 */
+function fixBrokenSyntax(protectedText) {
+  return protectedText
+    .replace(/^([ \t]*\d+)。[ \t]*/gm, '$1. ')
+    .replace(/【([^】\n]+)】\(([^)\n]+)\)/g, '[$1]($2)');
+}
+
+/** 无序列表符号统一（- / * / +），并转换 •、●、· 等伪列表；分割线（* * *）保持不变 */
+function normalizeBulletList(protectedText, style) {
+  const s = style === '*' || style === '+' ? style : '-';
+  return protectedText
+    .split('\n')
+    .map((line) => {
+      if (THEMATIC_BREAK_RE.test(line)) return line;
+      return line.replace(/^([ \t]*)(?:[-*+]|[\u2022\u25cf\u25cb\u00b7])[ \t]+/, '$1' + s + ' ');
+    })
+    .join('\n');
+}
+
+/** 有序列表编号连续重排；按缩进维护栈，嵌套列表与续行不会打断外层编号 */
+function normalizeOrderedList(protectedText) {
+  const lines = protectedText.split('\n');
+  const stack = []; // { indent, marker, num }
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^([ \t]*)(\d+)([.)])[ \t]+(.*)$/);
+    if (m) {
+      const indent = m[1].length;
+      const marker = m[3];
+      while (stack.length && stack[stack.length - 1].indent > indent) stack.pop();
+      let top = stack[stack.length - 1];
+      if (top && top.indent === indent) {
+        if (top.marker === marker) top.num++;
+        else {
+          top.marker = marker;
+          top.num = 1;
+        }
+      } else {
+        top = { indent, marker, num: 1 };
+        stack.push(top);
+      }
+      lines[i] = m[1] + top.num + marker + ' ' + m[4];
+    } else if (lines[i].trim() !== '') {
+      const indent = (lines[i].match(/^[ \t]*/) || [''])[0].length;
+      // 缩进更深的行视为列表项续行，不清空编号栈；同级的正文才重置
+      if (!stack.length || indent <= stack[stack.length - 1].indent) stack.length = 0;
+    }
+  }
+  return lines.join('\n');
+}
+
+/** 修 ##标题 这类缺少空格的写法 */
+function fixHeadingSpace(protectedText) {
+  return protectedText.replace(/^(#{1,6})([^# \t])/gm, '$1 $2');
+}
+
+/** 标题层级不跳级（仅在已有上级标题时收敛，避免误改首个标题） */
+function fixHeadingIncrement(protectedText) {
+  const lines = protectedText.split('\n');
+  let prev = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^([ \t]*)(#{1,6})([ \t]+)(.*)$/);
+    if (!m) continue;
+    let level = m[2].length;
+    if (prev > 0 && level > prev + 1) level = prev + 1;
+    lines[i] = m[1] + '#'.repeat(level) + m[3] + m[4];
+    prev = level;
+  }
+  return lines.join('\n');
+}
+
+/** 标题层级统一升 / 降一级（clamp 在 1~6） */
+function shiftHeadingLevel(protectedText, delta) {
+  const d = delta < 0 ? -1 : 1;
+  return protectedText.replace(/^([ \t]*)(#{1,6})([ \t]+)/gm, (m, indent, hashes, sp) => {
+    const level = Math.min(6, Math.max(1, hashes.length + d));
+    return indent + '#'.repeat(level) + sp;
+  });
+}
+
+/** 表格竖线对齐（按中文显示宽度计算，支持 :--- / :---: / ---: ） */
+function alignTableColumns(protectedText, map) {
+  const lines = protectedText.split('\n');
+  const isTableLine = (l) => /^[ \t]*\|/.test(l) && /\|[ \t]*$/.test(l);
+  const isDivider = (l) => /^[ \t]*\|?[ \t]*:?-{1,}:?[ \t]*(\|[ \t]*:?-{1,}:?[ \t]*)*\|?[ \t]*$/.test(l) && l.includes('-');
+
+  const splitCells = (line) => {
+    let inner = line.trim();
+    if (inner.startsWith('|')) inner = inner.slice(1);
+    if (inner.endsWith('|')) inner = inner.slice(0, -1);
+    // 忽略 \| 转义分隔符
+    const cells = [];
+    let cur = '';
+    for (let i = 0; i < inner.length; i++) {
+      if (inner[i] === '\\' && inner[i + 1] === '|') {
+        cur += '\\|';
+        i++;
+      } else if (inner[i] === '|') {
+        cells.push(cur.trim());
+        cur = '';
+      } else {
+        cur += inner[i];
+      }
+    }
+    cells.push(cur.trim());
+    return cells;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    if (!isTableLine(lines[i]) || i + 1 >= lines.length || !isDivider(lines[i + 1])) continue;
+    const start = i;
+    let end = i + 1;
+    while (end + 1 < lines.length && isTableLine(lines[end + 1]) && !isDivider(lines[end + 1])) end++;
+
+    const tableLines = lines.slice(start, end + 1);
+    const parsed = tableLines.map((l, idx) => ({
+      cells: splitCells(l),
+      isDivider: idx === 1
+    }));
+    const aligns = parsed[1].cells.map((c) =>
+      /^:.*:$/.test(c) ? 'center' : /:$/.test(c) ? 'right' : 'left'
+    );
+    const colCount = Math.max(...parsed.map((r) => r.cells.length));
+    const widths = new Array(colCount).fill(0);
+    for (const row of parsed) {
+      if (row.isDivider) continue;
+      for (let c = 0; c < row.cells.length; c++) {
+        widths[c] = Math.max(widths[c], visualWidth(row.cells[c], map));
+      }
+    }
+    for (let c = 0; c < colCount; c++) widths[c] = Math.max(widths[c], 3);
+
+    for (let r = 0; r < parsed.length; r++) {
+      const row = parsed[r];
+      const padded = [];
+      for (let c = 0; c < colCount; c++) {
+        const content = row.cells[c] || '';
+        if (row.isDivider) {
+          const leftColon = content.startsWith(':');
+          const rightColon = content.endsWith(':');
+          const dashes = '-'.repeat(Math.max(1, widths[c] - (leftColon ? 1 : 0) - (rightColon ? 1 : 0)));
+          padded.push((leftColon ? ':' : '') + dashes + (rightColon ? ':' : ''));
+        } else {
+          padded.push(padCell(content, widths[c], aligns[c] || 'left', map));
+        }
+      }
+      lines[start + r] = '| ' + padded.join(' | ') + ' |';
+    }
+    i = end;
+  }
+  return lines.join('\n');
+}
+
+/** 英文标点按中文语境转全角（保守策略：仅当紧邻中文字符时转换） */
+function convertEnglishPunctuation(protectedText) {
+  const pairs = [
+    [',', '，'], [';', '；'], [':', '：'], ['?', '？'], ['!', '！'],
+    ['(', '（'], [')', '）']
+  ];
+  let s = protectedText;
+  for (const [en, zh] of pairs) {
+    const esc = en === '(' || en === ')' || en === '?' || en === '.' ? '\\' + en : en;
+    const reLeft = new RegExp('([' + CJK + '])' + esc, 'g');
+    s = s.replace(reLeft, '$1' + zh);
+    const reRight = new RegExp(esc + '([' + CJK + '])', 'g');
+    s = s.replace(reRight, zh + '$1');
+  }
+  // 英文词或数字后的标点，若其后紧跟空白 + 中文，也视为中文句内标点
+  s = s.replace(new RegExp('([A-Za-z0-9]),[ \\t]+(?=[' + CJK + '])', 'g'), '$1， ');
+  s = s.replace(new RegExp('([A-Za-z0-9]);[ \\t]+(?=[' + CJK + '])', 'g'), '$1； ');
+  s = s.replace(new RegExp('([A-Za-z0-9]):[ \\t]+(?=[' + CJK + '])', 'g'), '$1： ');
+  s = s.replace(new RegExp('([A-Za-z0-9])![ \\t]+(?=[' + CJK + '])', 'g'), '$1！ ');
+  s = s.replace(new RegExp('([A-Za-z0-9])\\?[ \\t]+(?=[' + CJK + '])', 'g'), '$1？ ');
+  // 句号：只在行内有中文时转换行尾句号，避免误伤 3.14、文件名与纯英文行
+  s = s
+    .split('\n')
+    .map((line) => (CJK_CHAR.test(line) ? line.replace(/\.([ \t]*)$/, '。$1') : line))
+    .join('\n');
+  s = s.replace(new RegExp('([' + CJK + '])\\.(?=[ \\t])', 'g'), '$1。');
+  return s;
+}
+
+/** 中文与英文 / 数字之间补空格 */
+function spaceCjkLatin(protectedText, withNumbers) {
+  const latin = withNumbers === false ? 'A-Za-z' : 'A-Za-z0-9';
+  return protectedText
+    .replace(new RegExp('([' + CJK + '])([' + latin + '])', 'g'), '$1 $2')
+    .replace(new RegExp('([' + latin + '])([' + CJK + '])', 'g'), '$1 $2');
+}
+
+/** 清理全角标点旁多余的空格（标点保留 # / - / > / 1. 等 Markdown 块标记后的必要空格） */
+function removeSpaceAroundCjkPunct(protectedText) {
+  const markerOnly = /^[ \t]*(?:(?:#{1,6}|>|[-*+]|\d+[.)])[ \t]*)+$/;
+  return protectedText
+    .split('\n')
+    .map((line) =>
+      line.replace(/[ \t]+([，。！？；：、）】》」』（【《「『])/g, (m, punct, offset, whole) => {
+        const before = whole.slice(0, offset);
+        if (before.trim() === '' || markerOnly.test(before)) return m;
+        return punct;
+      })
+    )
+    .join('\n')
+    .replace(/([，。！？；：、）】》」』])[ \t]+/g, '$1')
+    .replace(/([（【《「『])[ \t]+/g, '$1');
+}
+
+/** 去除行尾空格 */
+function trimTrailingSpaces(protectedText, keepHardLineBreaks) {
+  if (keepHardLineBreaks) {
+    return protectedText
+      .split('\n')
+      .map((line) => (/  $/.test(line) ? line.replace(/[ \t]*  $/, '  ') : line.replace(/[ \t]+$/, '')))
+      .join('\n');
+  }
+  return protectedText.replace(/[ \t]+$/gm, '');
+}
+
+/** 压缩连续空行（含只有空格的“空行”），最多保留 max 个空行 */
+function collapseBlankLines(protectedText, max) {
+  const n = Number(max);
+  const m = Math.max(0, Number.isFinite(n) ? n : 1);
+  const lines = protectedText.split('\n');
+  const endedWithNewline = lines.length > 1 && lines[lines.length - 1] === '';
+  if (endedWithNewline) lines.pop();
+  const out = [];
+  let blankRun = 0;
+  for (const line of lines) {
+    if (line.trim() === '') {
+      blankRun++;
+      if (blankRun <= m) out.push('');
+    } else {
+      blankRun = 0;
+      out.push(line);
+    }
+  }
+  const joined = out.join('\n');
+  return endedWithNewline ? joined + '\n' : joined;
+}
+
+/** 标题、表格、代码块、引用、分割线等块元素前后补空行 */
+function blankLinesAroundBlocks(protectedText, max) {
+  const lines = protectedText.split('\n');
+  const isBlockStart = (l) =>
+    /^[ \t]{0,3}#{1,6}[ \t]+/.test(l) ||
+    BLOCK_TOKEN_LINE_RE.test(l) ||
+    /^[ \t]*\|/.test(l) ||
+    /^[ \t]{0,3}>/.test(l) ||
+    THEMATIC_BREAK_RE.test(l);
+  const isList = (l) => /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/.test(l);
+
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const prev = out.length ? out[out.length - 1] : null;
+    if (isBlockStart(line) && prev !== null && prev.trim() !== '' && !isBlockStart(prev) && !isList(prev)) {
+      out.push('');
+    }
+    out.push(line);
+    const next = lines[i + 1];
+    if (
+      next !== undefined &&
+      next.trim() !== '' &&
+      (isBlockStart(line) && !isBlockStart(next) && !isList(next)) &&
+      !(isList(line) && isList(next)) &&
+      !(isBlockStart(line) && /^[ \t]*\|/.test(next))
+    ) {
+      out.push('');
+    }
+  }
+  return collapseBlankLines(out.join('\n'), max === undefined ? 1 : max);
+}
+
+/** 文件末尾补一个换行 */
+function ensureFinalNewline(text) {
+  if (text === '') return text;
+  return text.replace(/\n+$/, '') + '\n';
+}
+
+/** 批量去除所有空行（增强编辑 Ctrl+Alt+L 对应命令） */
+function removeAllBlankLines(protectedText) {
+  return protectedText
+    .split('\n')
+    .filter((l) => l.trim() !== '')
+    .join('\n');
+}
+
+/** 每个非空行之间插入空行（增强编辑 Ctrl+Shift+L 对应命令） */
+function insertBlankLines(protectedText) {
+  const lines = protectedText.split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    out.push(lines[i]);
+    if (lines[i].trim() !== '' && lines[i + 1] !== undefined && lines[i + 1].trim() !== '') {
+      out.push('');
+    }
+  }
+  return out.join('\n');
+}
+
+/** 去掉围栏代码块的外层围栏，保留代码正文 */
+function unwrapCodeFence(content) {
+  const lines = content.split('\n');
+  const fm = lines[0] && lines[0].match(/^[ \t]{0,3}(`{3,}|~{3,})/);
+  if (!fm) return content;
+  if (lines.length === 1) return '';
+  const close = new RegExp('^[ \\t]{0,3}' + fm[1][0] + '{' + fm[1].length + ',}[ \\t]*$');
+  const end = close.test(lines[lines.length - 1]) ? -1 : undefined;
+  return lines.slice(1, end).join('\n');
+}
+
+/**
+ * 把被保护的片段还原为纯文本：代码/公式只去定界符，内容原样保留；
+ * 图片、注释、frontmatter 丢弃；链接保留可见文字。
+ */
+function plainFromFragment(content, kind) {
+  switch (kind) {
+    case 'frontmatter':
+    case 'comment':
+    case 'htmlcomment':
+    case 'image':
+    case 'embed':
+      return '';
+    case 'fence':
+      return unwrapCodeFence(content);
+    case 'mathblock': {
+      let body = content.replace(/^[ \t]*\$\$/, '');
+      body = body.replace(/\$\$[ \t]*$/, '');
+      return body.trim();
+    }
+    case 'inlinecode': {
+      const run = (content.match(/^`+/) || [''])[0];
+      if (run && content.endsWith(run) && content.length >= run.length * 2) {
+        let code = content.slice(run.length, content.length - run.length);
+        if (/^ .* $/.test(code) && !/^ +$/.test(code)) code = code.slice(1, -1);
+        return code;
+      }
+      return content;
+    }
+    case 'inlinemath': {
+      if (content.startsWith('$$') && content.endsWith('$$')) return content.slice(2, -2);
+      if (content.startsWith('$') && content.endsWith('$')) return content.slice(1, -1);
+      return content;
+    }
+    case 'wikilink': {
+      const alias = content.match(/^\[\[([^\]|]+)\|([^\]]+)\]\]$/);
+      if (alias) return stripMarkdown(alias[2]);
+      const simple = content.match(/^\[\[([^\]]+)\]\]$/);
+      if (simple) return stripMarkdown(simple[1]);
+      return content;
+    }
+    case 'link': {
+      const m = content.match(/^\[([^\]]*)\]\([^)]+\)$/);
+      if (m) return stripMarkdown(m[1]);
+      return content;
+    }
+    case 'autolink':
+      return content.replace(/^<([^>\n]+)>$/, '$1');
+    default:
+      return content;
+  }
+}
+
+/** 去除选中文本的所有 Markdown 语法，得到纯文本（增强编辑 Ctrl+Alt+Z 对应命令） */
+function stripMarkdown(text) {
+  // 先保护代码、公式、链接、注释等片段：外层语法照常去除，片段内容原样保留
+  const p = protectFragments(text);
+  let s = p.text;
+  s = s.replace(/^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*\r?\n?/, '');      // frontmatter（兜底）
+  s = s.replace(/^([ \t]*)(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n[ \t]*\2[ \t]*$/gm, '$1$3'); // 围栏（兜底）
+  s = s.replace(/!\[\[([^\]|]+)\|([^\]]+)\]\]/g, '');                    // 嵌入图片
+  s = s.replace(/!\[\[[^\]]+\]\]/g, '');
+  s = s.replace(/!\[[^\]]*\]\([^)]+\)/g, '');
+  s = s.replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2');                   // Wiki 链接别名
+  s = s.replace(/\[\[([^\]]+)\]\]/g, '$1');
+  s = s.replace(/\[([^\]]*)\]\([^)]+\)/g, '$1');                         // 普通链接
+  s = s.replace(/%%[\s\S]*?%%/g, '');                                    // 注释
+  s = s.replace(/<!--[\s\S]*?-->/g, '');
+  s = s.replace(/^\s*[-*+]\s+\[[ xX]\]\s+/gm, '');                       // 任务列表
+  s = s.replace(/^([ \t]*)(?:[-*+]|\d+[.)])\s+/gm, '$1');                // 列表符号
+  s = s.replace(/^[ \t]*#{1,6}[ \t]+/gm, '');                            // 标题井号
+  s = s.replace(/^[ \t]{0,3}>[ \t]?/gm, '');                             // 引用
+  s = s.replace(/^[ \t]*\|?[ \t]*:?-{1,}:?[ \t]*(\|[ \t]*:?-{1,}:?[ \t]*)*\|?[ \t]*$/gm, ''); // 表格分隔行
+  s = s.replace(/\|/g, ' ');                                             // 表格竖线
+  s = s.replace(/\*\*\*(.+?)\*\*\*/g, '$1').replace(/___(.+?)___/g, '$1');
+  s = s.replace(/\*\*(.+?)\*\*/g, '$1').replace(/__(.+?)__/g, '$1');
+  s = s.replace(/==(.+?)==/g, '$1');
+  s = s.replace(/~~(.+?)~~/g, '$1');
+  s = s.replace(/`([^`\n]+)`/g, '$1');
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1$2');
+  s = s.replace(/(^|[^_])_([^_\n]+)_/g, '$1$2');
+  s = s.replace(/\\([\\`*_{}\[\]()#+\-.!|>])/g, '$1');
+  const resolve = (str) => {
+    let out = str;
+    for (let depth = 0; depth < 20; depth++) {
+      const next = out.replace(TOKEN_RE, (m) => {
+        if (!p.map.has(m)) return m;
+        return plainFromFragment(p.map.get(m), p.kinds.get(m));
+      });
+      if (next === out) return out;
+      out = next;
+    }
+    return out;
+  };
+  return resolve(s);
+}
+
+/* ============================================================
+ * 三·补、章回 / 数字序号 → 标题识别
+ * ============================================================ */
+
+const CN_NUM = '零〇一二两三四五六七八九十百千万';
+const CHAPTER_UNITS = '回章节卷部篇集折出幕';
+// 「第一回」「第三章」「第二节」「第十卷」等
+const CHAPTER_RE = new RegExp('^[ \\t]*第[' + CN_NUM + '0-9]+[' + CHAPTER_UNITS + '][^\\n]*$');
+// 「一、」「十二、」「1、」「10、」等数字 + 顿号
+const NUMBER_DUNHAO_RE = new RegExp('^[ \\t]*[' + CN_NUM + '0-9]+、[ \\t]*\\S[^\\n]*$');
+const HEADING_LINE_RE = /^[ \t]*#{1,6}[ \t]+/;
+
+/**
+ * 把「第X回/章/节…」与「一、」「1、」等识别为下一级标题；
+ * 把第一个识别点之前的第一段正文提升为上一级标题（如书名 / 总标题）。
+ * 已受保护的块（YAML、代码块、块公式）与已有标题不会被改动，天然幂等。
+ */
+function detectChapterHeadings(protectedText, cfg) {
+  const lines = protectedText.split('\n');
+  const numberEnabled = cfg.chapterNumberAsHeading !== false;
+  const isProtectedBlock = (l) => BLOCK_TOKEN_LINE_RE.test(l);
+  const isOnlyToken = (l) => /^[ \t]*(?:\uE000[BI]\d+\uE001[ \t]*)+$/.test(l);
+  const isChapterLike = (l) => CHAPTER_RE.test(l) || (numberEnabled && NUMBER_DUNHAO_RE.test(l));
+  const isHit = (l) => {
+    if (HEADING_LINE_RE.test(l) || isProtectedBlock(l) || !l.trim()) return false;
+    if (!isChapterLike(l)) return false;
+    // 以句末标点结尾的行通常是正文段落，而非标题
+    if (SENTENCE_PUNCT_END_RE.test(l)) return false;
+    // 「第三回合」「第一节课」等是次数/课时，不是分回/分节
+    if (/^[ \t]*第[^ \t]*回合/.test(l) || /^[ \t]*第[^ \t]*节课/.test(l)) return false;
+    return true;
+  };
+
+  const hits = [];
+  for (let i = 0; i < lines.length; i++) if (isHit(lines[i])) hits.push(i);
+  if (!hits.length) return protectedText;
+
+  const clampLevel = (v, def) => {
+    const n = Number(v);
+    return Number.isInteger(n) && n >= 1 && n <= 6 ? n : def;
+  };
+  let upper = clampLevel(cfg.chapterUpperLevel, 1);
+  let lower = clampLevel(cfg.chapterLowerLevel, 2);
+  if (cfg.chapterAutoLevel) {
+    // 依据第一个识别点之前已有标题的最高级别自动决定
+    let minHeading = 7;
+    for (let i = 0; i < hits[0]; i++) {
+      const m = lines[i].match(/^[ \t]*(#{1,6})[ \t]+/);
+      if (m) minHeading = Math.min(minHeading, m[1].length);
+    }
+    if (minHeading <= 6) {
+      upper = minHeading;
+      lower = Math.min(6, minHeading + 1);
+    }
+  }
+
+  const out = lines.slice();
+  for (const i of hits) {
+    out[i] = '#'.repeat(lower) + ' ' + lines[i].trim();
+  }
+
+  // 第一个识别点之前的第一段正文 → 上一级标题（如书名 / 总标题）。
+  // 只提升第一段，且最多 8 行 / 200 字，避免把整篇序言压成一个标题。
+  const first = hits[0];
+  const prefixTexts = [];
+  const prefixIndexes = [];
+  let insertAt = -1;
+  let hasExistingHeading = false;
+  let structuralPrefix = false;
+  let sentencePrefix = false;
+  let paragraphEnded = false;
+  let paragraphOpen = false;
+  for (let i = 0; i < first; i++) {
+    const l = lines[i];
+    if (l.trim() === '' || isProtectedBlock(l) || isOnlyToken(l)) {
+      if (paragraphOpen) paragraphEnded = true;
+      continue;
+    }
+    if (HEADING_LINE_RE.test(l)) { hasExistingHeading = true; break; }
+    if (paragraphEnded) continue;
+    if (isStructural(l)) {
+      if (!paragraphOpen) structuralPrefix = true;
+      paragraphEnded = true;
+      continue;
+    }
+    if (insertAt === -1) insertAt = i;
+    prefixIndexes.push(i);
+    prefixTexts.push(l.trim());
+    paragraphOpen = true;
+    // 段落式句子、被跳过的章回样式行都不当作书名/总标题提升
+    if (SENTENCE_PUNCT_END_RE.test(l) || isChapterLike(l)) sentencePrefix = true;
+  }
+  const joined = prefixTexts.join(' ');
+  const tooLong = prefixTexts.length > 8 || joined.length > 200;
+  if (!hasExistingHeading && !structuralPrefix && !sentencePrefix && paragraphOpen && insertAt !== -1 && !tooLong && joined) {
+    out[insertAt] = '#'.repeat(upper) + ' ' + joined;
+    for (const idx of prefixIndexes.slice(1)) out[idx] = '';
+  }
+  return out.join('\n');
+}
+
+/* ============================================================
+ * 三·补二、完结标记 → 分页分隔符
+ * ============================================================ */
+
+// 完结行两端允许出现的装饰符号（不含汉字与数字）
+const END_DECOR_RE = /^[\s【】\[\]（）()《》〈〉「」『』"'‘’—–\-_*·•:：!！。\.、~～]+|[\s【】\[\]（）()《》〈〉「」『』"'‘’—–\-_*·•:：!！。\.、~～]+$/g;
+
+function parseEndMarkers(raw) {
+  const list = String(raw || DEFAULT_SETTINGS.endMarkers)
+    .split(/[,，、;；\n]+/)
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+  return new Set(list.length ? list : ['完']);
+}
+
+function endMarkCore(line) {
+  return line.trim().replace(END_DECOR_RE, '').toLowerCase();
+}
+
+/**
+ * 看到「完 / 全文完 / 本章完 / （完） / —— 完 ——」等完结标记时，
+ * 在其后插入分页分隔符（默认 ---，前后留空行）。
+ * 仅当整行（去掉装饰符号后）恰好等于完结标记才触发，避免误伤正文中的「完成」「完善」。
+ * 已存在分隔符则跳过（幂等）；文末的完结标记默认不追加分隔符。
+ */
+function insertEndMarkSeparator(protectedText, cfg) {
+  const markers = parseEndMarkers(cfg.endMarkers);
+  const sep = String(cfg.endSeparator || '---').trim() || '---';
+  const skipLast = cfg.endSeparatorSkipLast !== false;
+  const lines = protectedText.split('\n');
+  const out = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    out.push(line);
+    if (BLOCK_TOKEN_LINE_RE.test(line) || !markers.has(endMarkCore(line))) continue;
+
+    // 找下一个非空行
+    let j = i + 1;
+    while (j < lines.length && lines[j].trim() === '') j++;
+    const hasFollowingContent = j < lines.length;
+    // 幂等：后面已有分隔符（自定义分隔符或任意标准水平线）则不再插入，并保留原有空行
+    if (hasFollowingContent && (lines[j].trim() === sep || THEMATIC_BREAK_RE.test(lines[j]))) continue;
+    if (skipLast && !hasFollowingContent) continue;
+
+    out.push('', sep, '');
+    i = j - 1; // 跳过原有空行，避免叠加
+  }
+  return out.join('\n');
+}
+
+/* ============================================================
+ * 四、单条命令入口与一键总控
+ * ============================================================ */
+
+/** 执行单条规则，自动完成「保护 → 处理 → 还原」 */
+function runRule(name, text, settings) {
+  const cfg = mergeSettings(settings);
+  return withCleanLineEndings(text, (source) => {
+    // 去语法命令需要看到原始 Markdown，不做片段保护（内部会自行保护代码/公式等）
+    if (name === 'stripMarkdown') return stripMarkdown(source);
+    const p = protectFragments(source);
+    let out = p.text;
+    switch (name) {
+      case 'mergeBrokenParagraphs': out = mergeBrokenParagraphs(out, cfg); break;
+      case 'fixBrokenSyntax':       out = fixBrokenSyntax(out); break;
+      case 'normalizeBulletList':   out = normalizeBulletList(out, cfg.bulletStyle); break;
+      case 'normalizeOrderedList':  out = normalizeOrderedList(out); break;
+      case 'fixHeadingSpace':       out = fixHeadingSpace(out); break;
+      case 'fixHeadingIncrement':   out = fixHeadingIncrement(out); break;
+      case 'headingLevelUp':        out = shiftHeadingLevel(out, 1); break;
+      case 'headingLevelDown':      out = shiftHeadingLevel(out, -1); break;
+      case 'alignTableColumns':     out = alignTableColumns(out, p.map); break;
+      case 'convertEnglishPunctuation': out = convertEnglishPunctuation(out); break;
+      case 'spaceCjkLatin':         out = spaceCjkLatin(out, cfg.spaceAroundNumbers); break;
+      case 'removeSpaceAroundCjkPunct': out = removeSpaceAroundCjkPunct(out); break;
+      case 'trimTrailingSpaces':    out = trimTrailingSpaces(out, cfg.keepHardLineBreaks); break;
+      case 'collapseBlankLines':    out = collapseBlankLines(out, cfg.maxConsecutiveBlankLines); break;
+      case 'blankLinesAroundBlocks': out = blankLinesAroundBlocks(out, cfg.maxConsecutiveBlankLines); break;
+      case 'ensureFinalNewline':    out = ensureFinalNewline(out); break;
+      case 'removeAllBlankLines':   out = removeAllBlankLines(out); break;
+      case 'insertBlankLines':      out = insertBlankLines(out); break;
+      case 'detectChapterHeadings': out = detectChapterHeadings(out, cfg); break;
+      case 'insertEndMarkSeparator': out = insertEndMarkSeparator(out, cfg); break;
+      default: throw new Error('Unknown formatter rule: ' + name);
+    }
+    return p.restore(out);
+  });
+}
+
+/** 一键规范化：按安全顺序执行所有已启用的规则 */
+const FORMAT_PIPELINE = [
+  'detectChapterHeadings', // 若开启，须在修断行之前先识别结构
+  'mergeBrokenParagraphs',
+  'fixBrokenSyntax',
+  'normalizeBulletList',
+  'normalizeOrderedList',
+  'fixHeadingSpace',
+  'fixHeadingIncrement',
+  'alignTableColumns',
+  'convertEnglishPunctuation',
+  'spaceCjkLatin',
+  'removeSpaceAroundCjkPunct',
+  'trimTrailingSpaces',
+  'collapseBlankLines',
+  'blankLinesAroundBlocks',
+  'insertEndMarkSeparator',
+  'ensureFinalNewline'
+];
+
+function formatWholeText(text, settings) {
+  const cfg = mergeSettings(settings);
+  return withCleanLineEndings(text, (source) => {
+    const p = protectFragments(source);
+    let out = p.text;
+    const applied = [];
+    const apply = (name, fn) => {
+      const next = fn(out);
+      if (next !== out) applied.push(name);
+      out = next;
+    };
+    for (const name of FORMAT_PIPELINE) {
+      if (!cfg.rules[name]) continue;
+      switch (name) {
+        case 'detectChapterHeadings': apply(name, () => detectChapterHeadings(out, cfg)); break;
+        case 'mergeBrokenParagraphs': apply(name, () => mergeBrokenParagraphs(out, cfg)); break;
+        case 'fixBrokenSyntax':       apply(name, () => fixBrokenSyntax(out)); break;
+        case 'normalizeBulletList':   apply(name, () => normalizeBulletList(out, cfg.bulletStyle)); break;
+        case 'normalizeOrderedList':  apply(name, () => normalizeOrderedList(out)); break;
+        case 'fixHeadingSpace':       apply(name, () => fixHeadingSpace(out)); break;
+        case 'fixHeadingIncrement':   apply(name, () => fixHeadingIncrement(out)); break;
+        case 'alignTableColumns':     apply(name, () => alignTableColumns(out, p.map)); break;
+        case 'convertEnglishPunctuation': apply(name, () => convertEnglishPunctuation(out)); break;
+        case 'spaceCjkLatin':         apply(name, () => spaceCjkLatin(out, cfg.spaceAroundNumbers)); break;
+        case 'removeSpaceAroundCjkPunct': apply(name, () => removeSpaceAroundCjkPunct(out)); break;
+        case 'trimTrailingSpaces':    apply(name, () => trimTrailingSpaces(out, cfg.keepHardLineBreaks)); break;
+        case 'collapseBlankLines':    apply(name, () => collapseBlankLines(out, cfg.maxConsecutiveBlankLines)); break;
+        case 'blankLinesAroundBlocks':apply(name, () => blankLinesAroundBlocks(out, cfg.maxConsecutiveBlankLines)); break;
+        case 'insertEndMarkSeparator':apply(name, () => insertEndMarkSeparator(out, cfg)); break;
+        case 'ensureFinalNewline':    apply(name, () => ensureFinalNewline(out)); break;
+      }
+    }
+    return { text: p.restore(out), applied };
+  });
+}
+
+module.exports = {
+  DEFAULT_SETTINGS,
+  mergeSettings,
+  protectFragments,
+  runRule,
+  formatWholeText,
+  FORMAT_PIPELINE,
+  AUTO_SEGMENT_RULES,
+  isAutoSegmentRule,
+  needsPaymentGate,
+  // 便于单测导出
+  _internals: {
+    mergeBrokenParagraphs, fixBrokenSyntax, normalizeBulletList, normalizeOrderedList,
+    fixHeadingSpace, fixHeadingIncrement, shiftHeadingLevel, alignTableColumns,
+    convertEnglishPunctuation, spaceCjkLatin, removeSpaceAroundCjkPunct,
+    trimTrailingSpaces, collapseBlankLines, blankLinesAroundBlocks, ensureFinalNewline,
+    removeAllBlankLines, insertBlankLines, stripMarkdown, visualWidth, detectChapterHeadings,
+    insertEndMarkSeparator, parseEndMarkers, endMarkCore
+  }
+};
