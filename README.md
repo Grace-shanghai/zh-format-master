@@ -2,9 +2,9 @@
 
 > One-click Chinese note formatting for [Obsidian](https://obsidian.md) — clean up text, normalize Markdown, and unify typography without breaking your code blocks or YAML frontmatter.
 
-**中文名：中文格式统一排版** · Plugin ID / Display name: `zh-format-master` · Version: `1.5.4`
+**中文名：中文格式统一排版** · Plugin ID / Display name: `zh-format-master` · Version: `1.5.5`
 
-A zero-dependency, no-build Obsidian plugin built as a modern, maintained replacement for the long-unmaintained "Enhanced Editing (ZH)" plugin. Drop four files into your vault and enable it — no Node.js, no bundler, no BRAT required.
+A zero-dependency, no-build Obsidian plugin built as a modern, maintained replacement for the long-unmaintained "Enhanced Editing (ZH)" plugin. Drop three files into your vault and enable it — no Node.js, no bundler, no BRAT required.
 
 ## Why this plugin
 
@@ -67,7 +67,7 @@ Combine with chapter detection to get `# Book → ## Chapter 1 → 完 → --- �
 
 ## Installation (manual)
 
-1. Download `main.js`, `formatters.js`, `manifest.json`, and `styles.css` into `<your-vault>/.obsidian/plugins/zh-format-master/`.
+1. Download `main.js`, `manifest.json`, and `styles.css` into `<your-vault>/.obsidian/plugins/zh-format-master/`. (`main.js` is self-contained — the formatting engine is bundled inside, so no separate `formatters.js` file is needed.)
 2. Restart Obsidian.
 3. Go to **Settings → Community plugins**, turn off **Restricted mode**, and enable **zh-format-master**.
 4. A `中文排版` item appears in the status bar; clicking it runs one-click normalization.
@@ -101,13 +101,18 @@ If you find this plugin useful and want to support its development, you can [spo
 
 ## Development
 
-Pure CommonJS, zero runtime dependencies, no build step. All formatting rules live in `formatters.js`; `main.js` is the Obsidian entry point and settings panel.
+Pure CommonJS, zero runtime dependencies. The formatting engine lives in `formatters.js` (used directly by the tests), and `main.src.js` is the plugin entry source; `build.js` inlines the engine into a self-contained `main.js` so it works with the Obsidian Community directory, which only distributes `main.js`, `manifest.json`, and `styles.css` (extra `.js` files are not downloaded). To rebuild `main.js` after editing the engine or entry source:
 
 ```bash
+node build.js
 node --test tests/*.test.js
 ```
 
 85 tests cover the placeholder protection mechanism, CRLF/BOM handling, block math, CJK table width, idempotency, nested ordered lists, chapter detection, end-mark separators, text-layer paragraph indentation and removal, standalone `---` preservation, the one-click Word plain-text copy command, the free-quota / soft-lock paywall logic, and an Obsidian-API smoke test of the plugin entry point.
+
+## Recent changes (v1.5.5)
+
+- **Self-contained `main.js`**: inlined the formatting engine into `main.js` via `build.js`, so the plugin installs and works correctly from the Obsidian Community directory (which only downloads `main.js`, `manifest.json`, and `styles.css`, and had flagged `formatters.js` as an unsupported extra file that would not be downloaded, breaking fresh installs). Manual installation is now three files; `formatters.js`, `main.src.js`, and `build.js` remain in the repository for development and testing.
 
 ## Recent changes (v1.5.4)
 
