@@ -1,9 +1,9 @@
 {
   "id": "zh-format-master",
   "name": "Chinese Format and Typography Unifier",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "minAppVersion": "1.4.0",
-  "description": "One-click Chinese Markdown formatting for Obsidian: fix broken lines, unify blank lines, lists, headings and tables, add CJK-Latin spacing, detect chapter headings and end-mark page breaks, while protecting code blocks and YAML.",
+  "description": "One-click Chinese Markdown formatting: normalize blank lines, lists, headings and tables, add CJK-Latin spacing, detect chapter headings and page breaks, protecting code blocks and YAML.",
   "author": "Grace-shanghai",
   "authorUrl": "https://github.com/Grace-shanghai",
   "isDesktopOnly": false
