@@ -24,6 +24,21 @@
   opacity: 1;
 }
 
+/* 设置页「支持作者」收款码：居中、限制宽度，深色主题下保留白底确保可扫 */
+.zh-format-master-donate {
+  margin: 12px 0;
+}
+
+.zh-format-master-donate img {
+  display: block;
+  width: 240px;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
 /* 完结分隔符：打印 / 导出 PDF 时在水平线后强制分页（仅在设置开启时生效） */
 @media print {
   .format-master-print-break .markdown-preview-view hr {
