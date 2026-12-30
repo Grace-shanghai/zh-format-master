@@ -1,5 +1,5 @@
 /*
- * main.js —— 中文格式统一排版（Chinese Format & Typography Unifier）Obsidian 插件入口
+ * main.js —— 中文格式统一排版（zh-format-master）Obsidian 插件入口
  *
  * 零构建依赖：CommonJS 直接由 Obsidian 加载，require('./formatters.js')。
  */
@@ -25,7 +25,8 @@ const RULE_LABELS = {
   blankLinesAroundBlocks: '块前后空行',
   ensureFinalNewline: '末尾换行',
   detectChapterHeadings: '章回/序号转标题',
-  insertEndMarkSeparator: '完结处插分页符'
+  insertEndMarkSeparator: '完结处插分页符',
+  indentParagraphs: '段首缩进两格'
 };
 
 class FormatMasterPlugin extends Plugin {
@@ -172,6 +173,35 @@ class FormatMasterPlugin extends Plugin {
     new Notice('已规范化：' + names + '（Ctrl+Z 可撤销）');
   }
 
+  /**
+   * 一键整理并复制为 Word 纯文本：按当前一键规则整理，强制写入段首缩进，
+   * 再去掉 Markdown 语法复制到剪贴板。不修改原笔记；有选区时只处理选区。
+   */
+  async formatAndCopyPlainText() {
+    const editor = this.getEditor();
+    if (!editor) return;
+
+    const selection = editor.getSelection();
+    const source = selection || editor.getValue();
+    const settings = {
+      ...this.settings,
+      rules: { ...this.settings.rules, indentParagraphs: true }
+    };
+    const formatted = F.formatWholeText(source, settings);
+    // 如果当前设置包含自动分段规则并实际执行了，同样走额度 / 软锁
+    if (formatted.applied.some((name) => F.isAutoSegmentRule(name)) && !(await this.allowAutoSegment())) {
+      new Notice('已取消本次整理并复制（含自动分段）');
+      return;
+    }
+    const plain = F.runRule('stripMarkdown', formatted.text, this.settings);
+    try {
+      await navigator.clipboard.writeText(plain);
+      new Notice((selection ? '已复制选中内容' : '已复制全文') + '为 Word 纯文本（原笔记未改动）');
+    } catch (e) {
+      new Notice('剪贴板不可用，请手动复制');
+    }
+  }
+
   /** 全量替换编辑器内容，保留光标大致位置，并合并为一次撤销事务 */
   replaceWholeEditor(editor, newText) {
     let cursorOffset = null;
@@ -196,6 +226,12 @@ class FormatMasterPlugin extends Plugin {
       callback: () => this.runWholeNoteFormat()
     });
 
+    this.addCommand({
+      id: 'format-and-copy-word-plain-text',
+      name: '一键整理并复制为 Word 纯文本（不改笔记）',
+      callback: () => this.formatAndCopyPlainText()
+    });
+
     const rules = [
       ['merge-broken-paragraphs', 'mergeBrokenParagraphs', '修复意外断行（合并段落）'],
       ['fix-broken-syntax', 'fixBrokenSyntax', '修复错误语法（1。列表 / 误用链接）'],
@@ -217,6 +253,8 @@ class FormatMasterPlugin extends Plugin {
       ['insert-blank-lines', 'insertBlankLines', '批量插入空行'],
       ['detect-chapter-headings', 'detectChapterHeadings', '章回 / 数字序号识别为标题'],
       ['insert-end-mark-separator', 'insertEndMarkSeparator', '在「完」等完结字处插入分页分隔符'],
+      ['indent-paragraphs', 'indentParagraphs', '段首缩进两格（正文写入全角空格，导出保留）'],
+      ['remove-indent-paragraphs', 'removeIndentParagraphs', '去除段首缩进（按当前缩进字符）'],
       ['strip-markdown', 'stripMarkdown', '去除所有 Markdown 语法（转为纯文本）']
     ];
     for (const [id, rule, label] of rules) {
@@ -325,6 +363,27 @@ class FormatMasterSettingTab extends PluginSettingTab {
       .setDesc('执行前把整篇原文复制到剪贴板，便于兜底')
       .addToggle((t) => t.setValue(!!this.plugin.settings.backupBeforeFormat).onChange(async (v) => {
         this.plugin.settings.backupBeforeFormat = v;
+        await this.plugin.saveSettings();
+      }));
+
+    new Setting(containerEl)
+      .setName('段首缩进字符')
+      .setDesc('「段首缩进两格」命令写入的字符；默认两个全角空格。四个半角空格会被 Markdown 当成代码块，已不再提供')
+      .addDropdown((d) => d
+        .addOption('\u3000\u3000', '两个全角空格（空两格，推荐）')
+        .addOption('\u3000', '一个全角空格')
+        .addOption('  ', '两个半角空格')
+        .setValue(this.plugin.settings.indentChars || '\u3000\u3000')
+        .onChange(async (v) => {
+          this.plugin.settings.indentChars = v;
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('段首缩进逐行生效')
+      .setDesc('开：每个正文行都缩进（适合古籍 / 小说等一行一段）；关：只缩进每个段落（空行或标题等结构行之后）的首行')
+      .addToggle((t) => t.setValue(!!this.plugin.settings.indentEveryLine).onChange(async (v) => {
+        this.plugin.settings.indentEveryLine = v;
         await this.plugin.saveSettings();
       }));
 

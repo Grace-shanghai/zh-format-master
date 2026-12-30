@@ -39,8 +39,11 @@ const DEFAULT_SETTINGS = {
     blankLinesAroundBlocks: true,
     ensureFinalNewline: true,
     detectChapterHeadings: false, // 结构识别较激进，默认仅手动命令调用，可在设置纳入一键
-    insertEndMarkSeparator: false // 同上，按需手动或设置开启
+    insertEndMarkSeparator: false, // 同上，按需手动或设置开启
+    indentParagraphs: false        // 段首加两个全角空格（文本层，导出仍保留）；默认仅手动命令调用
   },
+  indentChars: '\u3000\u3000',   // 段首缩进字符，默认两个全角空格（中文「空两格」）
+  indentEveryLine: false,        // 逐行缩进（适合单行分段的古籍/小说）；默认仅每段首行
   bulletStyle: '-',          // '-' | '*' | '+'
   maxConsecutiveBlankLines: 1,
   spaceAroundNumbers: true,  // 中英间隔是否包含数字
@@ -74,6 +77,19 @@ function isAutoSegmentRule(name) {
   return AUTO_SEGMENT_RULES.includes(name);
 }
 
+/**
+ * 规范化段首缩进字符：行首四个及以上半角空格或 Tab 会被 Markdown
+ * 当成缩进代码块，因此这类值统一回退到默认的两个全角空格。
+ */
+function normalizeIndentChars(value) {
+  if (typeof value !== 'string') return DEFAULT_SETTINGS.indentChars;
+  if (value === '') return '';
+  if (/^ {4,}/.test(value) || value.includes('\t') || /[\r\n]/.test(value)) {
+    return DEFAULT_SETTINGS.indentChars;
+  }
+  return value;
+}
+
 /** 是否已用尽免费额度且开启了软锁 */
 function needsPaymentGate(settings) {
   const cfg = mergeSettings(settings);
@@ -83,6 +99,7 @@ function needsPaymentGate(settings) {
 function mergeSettings(overrides) {
   const s = Object.assign({}, DEFAULT_SETTINGS, overrides || {});
   s.rules = Object.assign({}, DEFAULT_SETTINGS.rules, (overrides && overrides.rules) || {});
+  s.indentChars = normalizeIndentChars(s.indentChars);
   return s;
 }
 
@@ -685,7 +702,8 @@ function stripMarkdown(text) {
   s = s.replace(/^([ \t]*)(?:[-*+]|\d+[.)])\s+/gm, '$1');                // 列表符号
   s = s.replace(/^[ \t]*#{1,6}[ \t]+/gm, '');                            // 标题井号
   s = s.replace(/^[ \t]{0,3}>[ \t]?/gm, '');                             // 引用
-  s = s.replace(/^[ \t]*\|?[ \t]*:?-{1,}:?[ \t]*(\|[ \t]*:?-{1,}:?[ \t]*)*\|?[ \t]*$/gm, ''); // 表格分隔行
+  // 表格分隔行：只删除含竖线的行，保留独立的 --- 水平线（章节 / 分页分隔线）
+  s = s.replace(/^[ \t]*\|?[ \t]*:?-{1,}:?[ \t]*(\|[ \t]*:?-{1,}:?[ \t]*)*\|?[ \t]*$/gm, (m) => (m.includes('|') ? '' : m));
   s = s.replace(/\|/g, ' ');                                             // 表格竖线
   s = s.replace(/\*\*\*(.+?)\*\*\*/g, '$1').replace(/___(.+?)___/g, '$1');
   s = s.replace(/\*\*(.+?)\*\*/g, '$1').replace(/__(.+?)__/g, '$1');
@@ -863,6 +881,94 @@ function insertEndMarkSeparator(protectedText, cfg) {
 }
 
 /* ============================================================
+ * 三·补三、段首缩进（文本层，导出 Word / 其他平台仍保留）
+ * ============================================================ */
+
+// 已在段首出现的缩进字符（全角空格、半角空格、制表符）
+const LEADING_INDENT_RE = /^[\u3000 \t]/;
+// 脚注定义与 Markdown 引用式链接定义：[^1]: ... / [ref]: url
+const REFERENCE_DEF_RE = /^[ \t]*\[[^\]\n]+\]:/;
+// 会被 Markdown 解释为缩进代码块的写法
+const INDENTED_CODE_RE = /^(?: {4}|\t)/;
+
+/** 找出所有 Markdown 表格行（含没有首尾竖线的表格），供缩进 / 去缩进跳过 */
+function findTableLineIndexes(lines) {
+  const indexes = new Set();
+  const isDivider = (l) =>
+    l.includes('|') && /^[ \t]*\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[ \t]*)*\|?[ \t]*$/.test(l);
+  for (let i = 1; i < lines.length; i++) {
+    if (!isDivider(lines[i]) || !lines[i - 1].includes('|') || isDivider(lines[i - 1])) continue;
+    indexes.add(i - 1);
+    indexes.add(i);
+    for (let j = i + 1; j < lines.length && lines[j].includes('|') && !isDivider(lines[j]); j++) {
+      indexes.add(j);
+    }
+  }
+  return indexes;
+}
+
+function isChapterLikeLine(line, cfg) {
+  return CHAPTER_RE.test(line) || (cfg.chapterNumberAsHeading !== false && NUMBER_DUNHAO_RE.test(line));
+}
+
+/**
+ * 给正文段落的第一行加段首缩进（默认两个全角空格「　　」），适应中文排版习惯。
+ * 因为是真正写入 Markdown 源码的字符，导出到 Word / PDF / 其他平台时缩进仍在，
+ * 区别于纯渲染层的 CSS text-indent。
+ *
+ * 规则：
+ * - 只处理「段落首行」：空行或结构行（标题、列表、引用、表格、代码块 / YAML / 块公式、
+ *   分割线、章回 / 数字顿号行、脚注定义、引用式链接定义）之后的第一个正文行；
+ *   段落内续行（软换行）不加。
+ * - 已有缩进（全角/半角空格、Tab）的行跳过，保证幂等。
+ * - 若整篇都是单行分段（行间无空行，如古籍 / 小说正文），可用 indentEveryLine 逐行加。
+ */
+function indentParagraphs(protectedText, cfg) {
+  const indent = normalizeIndentChars(cfg.indentChars);
+  if (!indent) return protectedText;
+  const everyLine = !!cfg.indentEveryLine;
+  const lines = protectedText.split('\n');
+  const tableLines = findTableLineIndexes(lines);
+  let prevBlank = true; // 文件开头视为新段落起点
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() === '') { prevBlank = true; continue; }
+    if (isStructural(line) || isChapterLikeLine(line, cfg) || tableLines.has(i) || REFERENCE_DEF_RE.test(line)) {
+      // 结构行跳过，同时作为段落边界：下一行正文应视为新段首行
+      prevBlank = true;
+      continue;
+    }
+    const isFirstOfBlock = prevBlank;
+    prevBlank = false;
+    if (!everyLine && !isFirstOfBlock) continue;
+    if (LEADING_INDENT_RE.test(line)) continue;
+    lines[i] = indent + line;
+  }
+  return lines.join('\n');
+}
+
+/**
+ * 去除「段首缩进」写入的缩进字符（按当前 indentChars 每行移除一次）。
+ * 跳过标题、列表、引用、带首尾竖线的表格、代码块、章回行和缩进代码块等结构；
+ * 脚注 / 引用式链接定义和无外框表格若曾被误缩进，这里会清理掉。
+ */
+function removeIndentParagraphs(protectedText, cfg) {
+  const indent = normalizeIndentChars(cfg.indentChars);
+  if (!indent) return protectedText;
+  const lines = protectedText.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() === '') continue;
+    if (isStructural(line) || isChapterLikeLine(line, cfg)) continue;
+    if (INDENTED_CODE_RE.test(line)) continue;
+    if (!line.startsWith(indent)) continue;
+    lines[i] = line.slice(indent.length);
+  }
+  return lines.join('\n');
+}
+
+/* ============================================================
  * 四、单条命令入口与一键总控
  * ============================================================ */
 
@@ -895,6 +1001,8 @@ function runRule(name, text, settings) {
       case 'insertBlankLines':      out = insertBlankLines(out); break;
       case 'detectChapterHeadings': out = detectChapterHeadings(out, cfg); break;
       case 'insertEndMarkSeparator': out = insertEndMarkSeparator(out, cfg); break;
+      case 'indentParagraphs':      out = indentParagraphs(out, cfg); break;
+      case 'removeIndentParagraphs': out = removeIndentParagraphs(out, cfg); break;
       default: throw new Error('Unknown formatter rule: ' + name);
     }
     return p.restore(out);
@@ -918,7 +1026,8 @@ const FORMAT_PIPELINE = [
   'collapseBlankLines',
   'blankLinesAroundBlocks',
   'insertEndMarkSeparator',
-  'ensureFinalNewline'
+  'ensureFinalNewline',
+  'indentParagraphs' // 文本层缩进放最后，避免影响前面基于行首空白的空行/结构判断
 ];
 
 function formatWholeText(text, settings) {
@@ -951,6 +1060,7 @@ function formatWholeText(text, settings) {
         case 'blankLinesAroundBlocks':apply(name, () => blankLinesAroundBlocks(out, cfg.maxConsecutiveBlankLines)); break;
         case 'insertEndMarkSeparator':apply(name, () => insertEndMarkSeparator(out, cfg)); break;
         case 'ensureFinalNewline':    apply(name, () => ensureFinalNewline(out)); break;
+        case 'indentParagraphs':      apply(name, () => indentParagraphs(out, cfg)); break;
       }
     }
     return { text: p.restore(out), applied };
@@ -974,6 +1084,7 @@ module.exports = {
     convertEnglishPunctuation, spaceCjkLatin, removeSpaceAroundCjkPunct,
     trimTrailingSpaces, collapseBlankLines, blankLinesAroundBlocks, ensureFinalNewline,
     removeAllBlankLines, insertBlankLines, stripMarkdown, visualWidth, detectChapterHeadings,
-    insertEndMarkSeparator, parseEndMarkers, endMarkCore
+    insertEndMarkSeparator, parseEndMarkers, endMarkCore, indentParagraphs, removeIndentParagraphs,
+    normalizeIndentChars, findTableLineIndexes
   }
 };
