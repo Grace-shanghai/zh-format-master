@@ -1,7 +1,7 @@
 {
   "id": "zh-format-master",
   "name": "zh-format-master",
-  "version": "1.5.5",
+  "version": "1.5.11",
   "minAppVersion": "1.4.0",
   "description": "One-click Chinese Markdown formatting: normalize blank lines, lists, headings and tables, add CJK-Latin spacing, detect chapter headings and page breaks, protecting code blocks and YAML.",
   "author": "Grace-shanghai",
