@@ -4,7 +4,7 @@
  * 修改请改 formatters.js / main.src.js 后运行：node build.js
  */
 /*
- * main.src.js —— 中文格式统一排版（zh-format-master）Obsidian 插件入口源码
+ * main.src.js —— Chinese format（插件 id：zh-format-master）Obsidian 插件入口源码
  *
  * 引擎在 formatters.js，经 build.js 内联后产出自包含的 main.js。
  * 请修改本文件后运行：node build.js
@@ -51,9 +51,11 @@ const DEFAULT_SETTINGS = {
     fixHeadingIncrement: true,
     alignTableColumns: true,
     convertEnglishPunctuation: false,
-    spaceCjkLatin: true,
+    spaceCjkLatin: false, // 默认关：避免统一格式后留下可见空格；需要时用「添加中英/中数间隔」命令
     removeSpaceAroundCjkPunct: true,
     trimTrailingSpaces: true,
+    removeExtraSpaces: true,    // 清理正文多余可见空格（保留段首两格缩进）
+    autoOrderedHeadings: true,  // 长文序号规律体检 → 段落序号转小标题 → 后文缩进两格（并入一键排版）
     collapseBlankLines: true,
     blankLinesAroundBlocks: true,
     ensureFinalNewline: true,
@@ -66,6 +68,7 @@ const DEFAULT_SETTINGS = {
   bulletStyle: '-',          // '-' | '*' | '+'
   maxConsecutiveBlankLines: 1,
   spaceAroundNumbers: true,  // 中英间隔是否包含数字
+  autoOrderedHeadingsMinCount: 2, // 判定「文中格式相对固定」时，同一编号体系至少重复出现的次数
   keepHardLineBreaks: false, // 行尾两个空格的硬换行是否保留
   chapterUpperLevel: 1,      // 第一个「第X回/一、」之前内容提升为上一级标题的级别
   chapterLowerLevel: 2,      // 「第X回/章/节」「一、」识别为下一级标题的级别
@@ -96,7 +99,11 @@ const DEFAULT_SETTINGS = {
   exportUsage: 0,               // 已成功执行一键转出的次数
   exportLimit: 30,              // 免费额度（默认 30）
   exportPaywallEnabled: true,   // 达到额度后是否弹出付费确认（软锁）
-  exportMessage: ''             // 自定义付费提示文案（可选）
+  exportMessage: '',            // 自定义付费提示文案（可选）
+  // 列表/引用块/表格转 Word 富文本（并入一键转出 30 次额度，不新增计数）
+  exportRichBlocks: true,             // 默认开；超额软锁累计确认 3 次后自动关闭，一键转出仍可用
+  exportRichBlocksReminderLimit: 3,  // 超额后允许「仍要继续」的次数，达到后自动降级该能力
+  exportPaywallContinueCount: 0     // 超额后已确认「仍要继续」的次数
 };
 
 /** 属于「自动分段」、受免费额度约束的规则 */
@@ -129,6 +136,17 @@ function needsPaymentGate(settings) {
 function needsExportPaymentGate(settings) {
   const cfg = mergeSettings(settings);
   return !!cfg.exportPaywallEnabled && (Number(cfg.exportUsage) || 0) >= (Number(cfg.exportLimit) || 0);
+}
+
+/**
+ * 超额软锁累计「仍要继续」达到上限后，是否应关闭「列表/引用/表格富文本」能力。
+ * 只降级该能力，一键转出本身仍可用（不硬封）；关闭后返回 false，避免重复提示。
+ */
+function shouldDisableRichBlocks(settings) {
+  const cfg = mergeSettings(settings);
+  if (cfg.exportRichBlocks === false) return false;
+  const limit = Math.max(0, Number(cfg.exportRichBlocksReminderLimit) || 0);
+  return (Number(cfg.exportPaywallContinueCount) || 0) >= limit;
 }
 
 function mergeSettings(overrides) {
@@ -946,6 +964,51 @@ function chapterRank(line, cfg) {
 }
 
 /**
+ * 第一个识别点之前的第一段正文 → 上一级标题（如书名 / 总标题）。
+ * 只提升第一段，且最多 8 行 / 200 字，避免把整篇序言压成一个标题。
+ * 供 detectChapterHeadings 与 autoOrderedHeadings 共用，保证两条链路口径一致。
+ */
+function promotePrefixToHeading(lines, first, upper, cfg) {
+  const out = lines.slice();
+  const prefixTexts = [];
+  const prefixIndexes = [];
+  let insertAt = -1;
+  let hasExistingHeading = false;
+  let structuralPrefix = false;
+  let sentencePrefix = false;
+  let paragraphEnded = false;
+  let paragraphOpen = false;
+  for (let i = 0; i < first; i++) {
+    const l = lines[i];
+    if (l.trim() === '' || BLOCK_TOKEN_LINE_RE.test(l)
+      || /^[ \t\u3000]*(?:\uE000[BI]\d+\uE001[ \t\u3000]*)+$/.test(l)) {
+      if (paragraphOpen) paragraphEnded = true;
+      continue;
+    }
+    if (HEADING_LINE_RE.test(l)) { hasExistingHeading = true; break; }
+    if (paragraphEnded) continue;
+    if (isStructural(l)) {
+      if (!paragraphOpen) structuralPrefix = true;
+      paragraphEnded = true;
+      continue;
+    }
+    if (insertAt === -1) insertAt = i;
+    prefixIndexes.push(i);
+    prefixTexts.push(l.trim());
+    paragraphOpen = true;
+    // 段落式句子、被跳过的章回样式行都不当作书名/总标题提升
+    if (SENTENCE_PUNCT_END_RE.test(l) || isChapterLikeLine(l, cfg)) sentencePrefix = true;
+  }
+  const joined = prefixTexts.join(' ');
+  const tooLong = prefixTexts.length > 8 || joined.length > 200;
+  if (!hasExistingHeading && !structuralPrefix && !sentencePrefix && paragraphOpen && insertAt !== -1 && !tooLong && joined) {
+    out[insertAt] = '#'.repeat(upper) + ' ' + joined;
+    for (const idx of prefixIndexes.slice(1)) out[idx] = '';
+  }
+  return out;
+}
+
+/**
  * 把「第X回/章/节…」「一、」「1、」「（一）」「（1）」「1.1」「上卷」「……第X」等
  * 有序层级序号识别为下一级标题；把第一个识别点之前的第一段正文提升为上一级标题（如书名 / 总标题）。
  * 已受保护的块（YAML、代码块、块公式）与已有标题不会被改动，天然幂等。
@@ -1003,44 +1066,7 @@ function detectChapterHeadings(protectedText, cfg) {
     out[i] = '#'.repeat(levelFor(i)) + ' ' + lines[i].trim();
   }
 
-  // 第一个识别点之前的第一段正文 → 上一级标题（如书名 / 总标题）。
-  // 只提升第一段，且最多 8 行 / 200 字，避免把整篇序言压成一个标题。
-  const first = hits[0];
-  const prefixTexts = [];
-  const prefixIndexes = [];
-  let insertAt = -1;
-  let hasExistingHeading = false;
-  let structuralPrefix = false;
-  let sentencePrefix = false;
-  let paragraphEnded = false;
-  let paragraphOpen = false;
-  for (let i = 0; i < first; i++) {
-    const l = lines[i];
-    if (l.trim() === '' || isProtectedBlock(l) || isOnlyToken(l)) {
-      if (paragraphOpen) paragraphEnded = true;
-      continue;
-    }
-    if (HEADING_LINE_RE.test(l)) { hasExistingHeading = true; break; }
-    if (paragraphEnded) continue;
-    if (isStructural(l)) {
-      if (!paragraphOpen) structuralPrefix = true;
-      paragraphEnded = true;
-      continue;
-    }
-    if (insertAt === -1) insertAt = i;
-    prefixIndexes.push(i);
-    prefixTexts.push(l.trim());
-    paragraphOpen = true;
-    // 段落式句子、被跳过的章回样式行都不当作书名/总标题提升
-    if (SENTENCE_PUNCT_END_RE.test(l) || isChapterLike(l)) sentencePrefix = true;
-  }
-  const joined = prefixTexts.join(' ');
-  const tooLong = prefixTexts.length > 8 || joined.length > 200;
-  if (!hasExistingHeading && !structuralPrefix && !sentencePrefix && paragraphOpen && insertAt !== -1 && !tooLong && joined) {
-    out[insertAt] = '#'.repeat(upper) + ' ' + joined;
-    for (const idx of prefixIndexes.slice(1)) out[idx] = '';
-  }
-  return out.join('\n');
+  return promotePrefixToHeading(out, hits[0], upper, cfg).join('\n');
 }
 
 /* ============================================================
@@ -1199,6 +1225,140 @@ function removeIndentParagraphs(protectedText, cfg) {
 }
 
 /* ============================================================
+ * 三·补四、长文序号规律体检 → 有序段落序号整理（并入「一键排版」，免费）
+ *
+ * 用户诉求：① 自动在长文中搜索各种有序符号；② 总结出数字规律、在文中格式
+ * 相对固定后，确认这些数字是「段落序号」而非正文里的数字；③ 把段落序号做
+ * 成小标题；④ 序号之后的正文段落首行缩进两格。
+ * 本能力并入「一键排版」，属于全文排版范畴，不计入自动分段 100 次额度。
+ * ============================================================ */
+
+// 编号体系分类（顺序即判定优先级）：先扫描、再按体系归纳规律
+const NUMBERING_FAMILIES = [
+  { key: 'chapter', label: '第X回/章/节/卷', re: CHAPTER_RE },
+  { key: 'volume', label: '上卷/卷一', re: VOLUME_RE },
+  { key: 'ancient', label: '古籍篇题……第X', re: ANCIENT_PIAN_RE },
+  { key: 'special', label: '序章/尾声/附录', re: SPECIAL_CHAPTER_RE },
+  { key: 'dunhao', label: '一、/1、', re: NUMBER_DUNHAO_RE },
+  { key: 'parenCn', label: '（一）', re: PAREN_NUMBER_RE },
+  { key: 'parenAr', label: '（1）', re: PAREN_NUMBER_RE },
+  { key: 'dot', label: '1.1/2.3.1', re: DOT_NUMBER_RE },
+  { key: 'singleDot', label: '1. 标题', re: SINGLE_DOT_NUMBER_RE }
+];
+
+function numberingFamilyOf(line, cfg) {
+  for (const f of NUMBERING_FAMILIES) {
+    if (f.key === 'singleDot' && !(cfg && cfg.chapterSingleDotAsHeading)) continue;
+    if (!f.re.test(line)) continue;
+    if (f.key === 'parenCn' && /^[ \t\u3000]*[（(][ \t]*\d/.test(line)) continue;
+    if (f.key === 'parenAr' && !/^[ \t\u3000]*[（(][ \t]*\d/.test(line)) continue;
+    return f;
+  }
+  return null;
+}
+
+/**
+ * 只读体检：扫描全文的各种有序符号，归纳编号体系与规律，排除疑似正文的数字行，
+ * 最后判定「文中格式是否相对固定」。不改动文本，供报告展示与实际整理共用。
+ */
+function analyzeNumberingPatterns(protectedText, cfg) {
+  const lines = String(protectedText).split('\n');
+  const families = new Map();
+  const hits = [];
+  const rejected = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (HEADING_LINE_RE.test(l) || BLOCK_TOKEN_LINE_RE.test(l) || !l.trim()) continue;
+    if (!isChapterLikeLine(l, cfg)) continue;
+    // 确认环节：句末标点结尾、次数/课时、超长行都更像正文而非段落序号
+    if (SENTENCE_PUNCT_END_RE.test(l) || /^[ \t\u3000]*第[^ \t]*回合/.test(l)
+      || /^[ \t\u3000]*第[^ \t]*节课/.test(l) || l.trim().length > 80) {
+      rejected.push({ line: i, text: l.trim().slice(0, 40), reason: '疑似正文' });
+      continue;
+    }
+    const fam = numberingFamilyOf(l, cfg);
+    if (!fam) { rejected.push({ line: i, text: l.trim().slice(0, 40), reason: '未归类' }); continue; }
+    hits.push({ line: i, text: l.trim(), family: fam.key, rank: chapterRank(l, cfg) });
+    const prev = families.get(fam.key) || { key: fam.key, label: fam.label, count: 0, samples: [] };
+    prev.count++;
+    if (prev.samples.length < 3) prev.samples.push(l.trim().slice(0, 40));
+    families.set(fam.key, prev);
+  }
+  const list = [...families.values()];
+  const minCount = Math.max(2, Number(cfg && cfg.autoOrderedHeadingsMinCount) || 2);
+  // 「格式相对固定」：至少一种编号体系重复出现，且确认的段落序号不少于 2 处
+  const stable = list.some((f) => f.count >= minCount) && hits.length >= 2;
+  return { families: list, hits, rejected, count: hits.length, stable, minCount };
+}
+
+/** 把体检确认的段落序号按编号粗细转小标题，并给之后的正文段落首行缩进两格 */
+function autoOrderedHeadings(protectedText, cfg) {
+  const report = analyzeNumberingPatterns(protectedText, cfg);
+  if (!report.stable) return protectedText;
+  const lines = String(protectedText).split('\n');
+  const n = Number(cfg.chapterLowerLevel);
+  const lower = Number.isInteger(n) && n >= 1 && n <= 6 ? n : 2;
+  const ranks = [...new Set(report.hits.map((h) => h.rank))].sort((a, b) => a - b);
+  const rankToLevel = new Map();
+  ranks.forEach((r, idx) => rankToLevel.set(r, Math.min(6, lower + idx)));
+  for (const h of report.hits) {
+    lines[h.line] = '#'.repeat(rankToLevel.get(h.rank) || lower) + ' ' + h.text;
+  }
+  // 与「章回识别」口径一致：第一个识别点之前的第一段短正文提升为上一级标题（书名 / 总标题）
+  const u = Number(cfg.chapterUpperLevel);
+  const upper = Number.isInteger(u) && u >= 1 && u <= 6 ? u : 1;
+  let out = promotePrefixToHeading(lines, report.hits[0].line, upper, cfg).join('\n');
+  // 先给标题等结构行前后补空行，让「后面的段落」成为独立的段首行，缩进才落得下去
+  out = blankLinesAroundBlocks(out, cfg.maxConsecutiveBlankLines);
+  out = indentParagraphs(out, cfg);
+  return out;
+}
+
+/* ============================================================
+ * 三·补五、清理正文多余空格（保留段首两格缩进）
+ * ============================================================ */
+
+const EXTRA_PUNCT = '，。！？；：、）】》」』（【《「『';
+const MD_LEAD_RE = /^([ \t\u3000]*(?:#{1,6}|>|[-*+]|\d+[.)])[ \t]+)/;
+
+/**
+ * 统一格式后仍可能留下可见空格：中英 / 中数间隔、全角标点旁、行尾、行内连续半角空格。
+ * 本规则只清「正文里多余的」，保留：段首缩进字符（默认两个全角空格）、
+ * Markdown 结构标记后的必要空格、表格行、块级占位符行、英文单词内部的单空格。
+ */
+function removeExtraSpaces(protectedText, cfg) {
+  const indent = normalizeIndentChars(cfg.indentChars);
+  const keepHardBreaks = !!cfg.keepHardLineBreaks;
+  return String(protectedText).split('\n').map((line) => {
+    if (BLOCK_TOKEN_LINE_RE.test(line) || /^[ \t]*\|/.test(line) || /^[ \t]*(?: {4}|\t)/.test(line)) return line;
+    let lead = '';
+    let body = line;
+    // 段首缩进（写入文本层的刻意空格）原样保留
+    if (indent && body.startsWith(indent)) { lead = indent; body = body.slice(indent.length); }
+    const md = body.match(MD_LEAD_RE);
+    if (md) { lead += md[1]; body = body.slice(md[1].length); }
+    else {
+      const ws = body.match(/^[ \t\u3000]+/);
+      if (ws) { lead += ws[0]; body = body.slice(ws[0].length); }
+    }
+    // 汉字与拉丁字母 / 数字之间的空格（含「版本 2026」「Word 文档」）
+    body = body.replace(new RegExp('([' + CJK + '])[ \\t]+([A-Za-z0-9])', 'g'), '$1$2');
+    body = body.replace(new RegExp('([A-Za-z0-9])[ \\t]+([' + CJK + '])', 'g'), '$1$2');
+    // 汉字之间的单个空格多为作者内容（如「第一回 脏腑经络先后病脉证」），不动
+    // 全角标点前后的空格
+    body = body.replace(new RegExp('[ \\t]+([' + EXTRA_PUNCT + '])', 'g'), '$1');
+    body = body.replace(new RegExp('([' + EXTRA_PUNCT + '])[ \\t]+', 'g'), '$1');
+    // 行尾空格（保留硬换行时仍保留恰好两个半角空格），先摘出行尾再压缩行内空格
+    let tail = '';
+    if (keepHardBreaks && / {2}$/.test(body)) { tail = '  '; body = body.replace(/[ \t]* {2}$/, ''); }
+    else body = body.replace(/[ \t]+$/, '');
+    // 行内连续半角空格压成一个（英文单词内部正常空格保留）
+    body = body.replace(/[ \t]{2,}/g, ' ');
+    return lead + body + tail;
+  }).join('\n');
+}
+
+/* ============================================================
  * 四、单条命令入口与一键总控
  * ============================================================ */
 
@@ -1224,6 +1384,8 @@ function runRule(name, text, settings) {
       case 'convertEnglishPunctuation': out = convertEnglishPunctuation(out); break;
       case 'spaceCjkLatin':         out = spaceCjkLatin(out, cfg.spaceAroundNumbers); break;
       case 'removeSpaceAroundCjkPunct': out = removeSpaceAroundCjkPunct(out); break;
+      case 'removeExtraSpaces':     out = removeExtraSpaces(out, cfg); break;
+      case 'autoOrderedHeadings':   out = autoOrderedHeadings(out, cfg); break;
       case 'trimTrailingSpaces':    out = trimTrailingSpaces(out, cfg.keepHardLineBreaks); break;
       case 'collapseBlankLines':    out = collapseBlankLines(out, cfg.maxConsecutiveBlankLines); break;
       case 'blankLinesAroundBlocks': out = blankLinesAroundBlocks(out, cfg.maxConsecutiveBlankLines); break;
@@ -1242,6 +1404,7 @@ function runRule(name, text, settings) {
 
 /** 一键规范化：按安全顺序执行所有已启用的规则 */
 const FORMAT_PIPELINE = [
+  'autoOrderedHeadings', // 先体检长文序号规律并转成小标题，避免后续修断行把连续编号行合并
   'detectChapterHeadings', // 若开启，须在修断行之前先识别结构
   'splitParagraphsByIndent', // 识别完章节后再按中文段首缩进拆段，避免被合并断行吞掉
   'mergeBrokenParagraphs',
@@ -1255,6 +1418,7 @@ const FORMAT_PIPELINE = [
   'spaceCjkLatin',
   'removeSpaceAroundCjkPunct',
   'trimTrailingSpaces',
+  'removeExtraSpaces',
   'collapseBlankLines',
   'blankLinesAroundBlocks',
   'insertEndMarkSeparator',
@@ -1269,6 +1433,7 @@ function formatWholeText(text, settings) {
     const p = protectFragments(source);
     let out = p.text;
     const applied = [];
+    let numbering = null;
     const apply = (name, fn) => {
       const next = fn(out);
       if (next !== out && !applied.includes(name)) applied.push(name);
@@ -1277,6 +1442,9 @@ function formatWholeText(text, settings) {
     for (const name of FORMAT_PIPELINE) {
       if (!cfg.rules[name]) continue;
       switch (name) {
+        case 'autoOrderedHeadings':
+          if (numbering === null) numbering = analyzeNumberingPatterns(out, cfg);
+          apply(name, () => autoOrderedHeadings(out, cfg)); break;
         case 'splitParagraphsByIndent': apply(name, () => splitParagraphsByIndent(out, cfg)); break;
         case 'detectChapterHeadings': apply(name, () => detectChapterHeadings(out, cfg)); break;
         case 'mergeBrokenParagraphs': apply(name, () => mergeBrokenParagraphs(out, cfg)); break;
@@ -1289,6 +1457,7 @@ function formatWholeText(text, settings) {
         case 'convertEnglishPunctuation': apply(name, () => convertEnglishPunctuation(out)); break;
         case 'spaceCjkLatin':         apply(name, () => spaceCjkLatin(out, cfg.spaceAroundNumbers)); break;
         case 'removeSpaceAroundCjkPunct': apply(name, () => removeSpaceAroundCjkPunct(out)); break;
+        case 'removeExtraSpaces':     apply(name, () => removeExtraSpaces(out, cfg)); break;
         case 'trimTrailingSpaces':    apply(name, () => trimTrailingSpaces(out, cfg.keepHardLineBreaks)); break;
         case 'collapseBlankLines':    apply(name, () => collapseBlankLines(out, cfg.maxConsecutiveBlankLines)); break;
         case 'blankLinesAroundBlocks':apply(name, () => blankLinesAroundBlocks(out, cfg.maxConsecutiveBlankLines)); break;
@@ -1297,7 +1466,7 @@ function formatWholeText(text, settings) {
         case 'indentParagraphs':      apply(name, () => indentParagraphs(out, cfg)); break;
       }
     }
-    return { text: p.restore(out), applied };
+    return { text: p.restore(out), applied, numbering };
   });
 }
 
@@ -1382,6 +1551,112 @@ function inlineToHtml(fragment, p) {
   return work;
 }
 
+/* ---- 列表 / 引用块 / 表格 → Word 富文本块（受 exportRichBlocks 开关控制）---- */
+
+const LIST_ITEM_RE = /^([ \t\u3000]*)(?:([-*+])|(\d+)[.)])[ \t]+(.*)$/;
+const QUOTE_LINE_RE = /^([ \t]*)(?:>[ \t]?)(.*)$/;
+const TABLE_SEP_RE = /^[ \t]*\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[ \t]*)*\|?[ \t]*$/;
+
+/** 表格分隔行：至少一段 --- / :---: / ---: 且由 | 分隔 */
+function isTableSepLine(line) {
+  if (!/\|/.test(line)) return false;
+  const cells = line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((s) => s.trim());
+  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+}
+
+function splitTableRow(line) {
+  return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((s) => s.trim());
+}
+
+/** 生成 ul/ol（支持按缩进层级嵌套） */
+function renderListBlock(items, inline) {
+  const indents = [...new Set(items.map((i) => i.indent))].sort((a, b) => a - b);
+  const levelOf = (w) => indents.indexOf(w);
+  let out = '';
+  const stack = []; // 每层当前列表标签 ul/ol
+  for (const it of items) {
+    const lvl = levelOf(it.indent);
+    const tag = it.ordered ? 'ol' : 'ul';
+    while (stack.length > lvl + 1) out += '</li></' + stack.pop() + '>';
+    if (stack.length === lvl + 1) {
+      if (stack[lvl] !== tag) {
+        out += '</li></' + stack.pop() + '><' + tag + '>';
+        stack.push(tag);
+      } else {
+        out += '</li>';
+      }
+    } else {
+      while (stack.length < lvl + 1) {
+        out += '<' + tag + '>';
+        stack.push(tag);
+      }
+    }
+    out += '<li>' + inline(it.content);
+  }
+  for (let i = stack.length - 1; i >= 0; i--) out += '</li></' + stack[i] + '>';
+  return out;
+}
+
+/** 把引用块内的行按嵌套 > 层级渲染为 blockquote（内层仍可做标题/正文） */
+function renderQuoteBlock(lines, inline, classify, rankToLevel, lower) {
+  const grouped = [];
+  for (const line of lines) {
+    let depth = 0;
+    let rest = line;
+    let m;
+    while ((m = rest.match(QUOTE_LINE_RE))) {
+      depth++;
+      rest = m[2];
+    }
+    grouped.push({ depth, text: rest });
+  }
+  const render = (arr, base) => {
+    let out = '';
+    let i = 0;
+    while (i < arr.length) {
+      const d = arr[i].depth;
+      if (d < base) { i++; continue; }
+      const buf = [];
+      while (i < arr.length && arr[i].depth === d) buf.push(arr[i].text), i++;
+      out += '<blockquote>';
+      for (const text of buf) {
+        const info = classify(text);
+        if (info && info.kind === 'rank') {
+          const lvl = rankToLevel.get(info.rank) || lower;
+          out += '<h' + lvl + '>' + inline(info.content) + '</h' + lvl + '>';
+        } else if (info && info.kind === 'heading') {
+          out += '<h' + info.level + '>' + inline(info.content) + '</h' + info.level + '>';
+        } else {
+          out += '<p>' + inline(text) + '</p>';
+        }
+      }
+      // 更深层递归
+      const deeper = [];
+      while (i < arr.length && arr[i].depth > d) deeper.push(arr[i]), i++;
+      if (deeper.length) out += render(deeper, d + 1);
+      out += '</blockquote>';
+    }
+    return out;
+  };
+  return render([...grouped], 0);
+}
+
+/** 生成 table（含对齐 style，单元格走 inline 富文本） */
+function renderTableBlock(lines, inline) {
+  const rows = lines.filter((l) => !isTableSepLine(l)).map(splitTableRow);
+  if (!rows.length) return '';
+  const sep = lines.find(isTableSepLine);
+  const aligns = sep ? splitTableRow(sep).map((c) => /^:-+:$/.test(c) ? 'center' : /-+:$/.test(c) ? 'right' : /^:-+/.test(c) ? 'left' : '') : [];
+  const styleOf = (i) => aligns[i] ? ' style="text-align:' + aligns[i] + '"' : '';
+  const cell = (v, i, tag) => '<' + tag + styleOf(i) + '>' + inline(v) + '</' + tag + '>';
+  let out = '<table style="border-collapse:collapse">';
+  out += '<thead><tr>' + rows[0].map((v, i) => cell(v, i, 'th')).join('') + '</tr></thead>';
+  if (rows.length > 1) {
+    out += '<tbody>' + rows.slice(1).map((r) => '<tr>' + r.map((v, i) => cell(v, i, 'td')).join('') + '</tr>').join('') + '</tbody>';
+  }
+  return out + '</table>';
+}
+
 /**
  * 从已格式化（或原始）文本生成 Word 可识别的富文本 HTML：
  * - 「第X回 / 一、 / （一） / 1.1 / 1.1.1 …」按编号粗细分派为 <h2>~<h6>（Word 标题样式，可进大纲/目录）
@@ -1422,7 +1697,11 @@ function buildWordHtml(text, settings) {
       codeBuf = [];
     };
 
-    for (const line of lines) {
+    const inline = (s) => inlineToHtml(s, p);
+    const richBlocks = cfg.exportRichBlocks !== false;
+
+    for (let idx = 0; idx < lines.length;) {
+      const line = lines[idx];
       const bt = line.match(BLOCK_TOKEN_LINE_RE);
       if (bt) {
         const tok = bt[0].trim();
@@ -1445,22 +1724,71 @@ function buildWordHtml(text, settings) {
         } else {
           bodyChunks.push('<p>' + inlineToHtml(content, p) + '</p>');
         }
+        idx++;
         continue;
       }
-      if (line.trim() === '') continue;
+      if (line.trim() === '') { idx++; continue; }
+      if (THEMATIC_BREAK_RE.test(line)) {
+        bodyChunks.push('<hr>');
+        idx++;
+        continue;
+      }
+
+      // 富文本块（默认开启；关闭或超额 3 次软提醒后自动降级为普通文本兜底）
+      if (richBlocks) {
+        // 表格：当前行含 |，且下一行是 :---: 分隔行
+        if (/\|/.test(line) && idx + 1 < lines.length && isTableSepLine(lines[idx + 1])) {
+          const buf = [line, lines[idx + 1]];
+          let k = idx + 2;
+          while (k < lines.length && /\|/.test(lines[k]) && lines[k].trim() !== ''
+            && !BLOCK_TOKEN_LINE_RE.test(lines[k])) {
+            buf.push(lines[k]);
+            k++;
+          }
+          bodyChunks.push(renderTableBlock(buf, inline));
+          idx = k;
+          continue;
+        }
+        // 引用块：连续 > 行（支持 > > 嵌套）
+        if (QUOTE_LINE_RE.test(line)) {
+          const buf = [];
+          let k = idx;
+          while (k < lines.length && QUOTE_LINE_RE.test(lines[k])) {
+            buf.push(lines[k]);
+            k++;
+          }
+          bodyChunks.push(renderQuoteBlock(buf, inline, classify, rankToLevel, lower));
+          idx = k;
+          continue;
+        }
+        // 列表：连续 - / * / + / 1. / 1) 行，按缩进层级嵌套
+        if (LIST_ITEM_RE.test(line)) {
+          const items = [];
+          let k = idx;
+          while (k < lines.length) {
+            const m = lines[k].match(LIST_ITEM_RE);
+            if (!m) break;
+            items.push({ indent: m[1].replace(/\t/g, '  ').length, ordered: !!m[3], content: m[4] });
+            k++;
+          }
+          if (items.length) {
+            bodyChunks.push(renderListBlock(items, inline));
+            idx = k;
+            continue;
+          }
+        }
+      }
 
       const info = classify(line);
       if (info && info.kind === 'rank') {
         const lvl = rankToLevel.get(info.rank) || lower;
-        bodyChunks.push('<h' + lvl + '>' + inlineToHtml(info.content, p) + '</h' + lvl + '>');
+        bodyChunks.push('<h' + lvl + '>' + inline(info.content) + '</h' + lvl + '>');
+        idx++;
         continue;
       }
       if (info && info.kind === 'heading') {
-        bodyChunks.push('<h' + info.level + '>' + inlineToHtml(info.content, p) + '</h' + info.level + '>');
-        continue;
-      }
-      if (THEMATIC_BREAK_RE.test(line)) {
-        bodyChunks.push('<hr>');
+        bodyChunks.push('<h' + info.level + '>' + inline(info.content) + '</h' + info.level + '>');
+        idx++;
         continue;
       }
       // 正文：源码层已写入全角空格缩进的段落改用 CSS text-indent，避免 Word 里双重缩进；
@@ -1468,8 +1796,9 @@ function buildWordHtml(text, settings) {
       const hadIndent = /^[\u3000 \t]+/.test(line);
       const text = line.replace(/^[\u3000 \t]+/, '');
       bodyChunks.push(hadIndent
-        ? '<p style="text-indent:2em">' + inlineToHtml(text, p) + '</p>'
-        : '<p>' + inlineToHtml(text, p) + '</p>');
+        ? '<p style="text-indent:2em">' + inline(text) + '</p>'
+        : '<p>' + inline(text) + '</p>');
+      idx++;
     }
     return '<html><body>\n' + bodyChunks.join('\n') + '\n</body></html>';
   });
@@ -1484,6 +1813,7 @@ module.exports = {
   buildWordHtml,
   escapeHtml,
   chapterRank,
+  analyzeNumberingPatterns,
   protectWordSeparators,
   restoreWordSeparators,
   FORMAT_PIPELINE,
@@ -1491,6 +1821,7 @@ module.exports = {
   isAutoSegmentRule,
   needsPaymentGate,
   needsExportPaymentGate,
+  shouldDisableRichBlocks,
   // 便于单测导出
   _internals: {
     mergeBrokenParagraphs, fixBrokenSyntax, normalizeBulletList, normalizeOrderedList,
@@ -1500,7 +1831,8 @@ module.exports = {
     removeAllBlankLines, insertBlankLines, stripMarkdown, visualWidth, detectChapterHeadings,
     insertEndMarkSeparator, parseEndMarkers, endMarkCore, indentParagraphs, removeIndentParagraphs,
     protectWordSeparators, restoreWordSeparators,
-    normalizeIndentChars, findTableLineIndexes, splitParagraphsByIndent
+    normalizeIndentChars, findTableLineIndexes, splitParagraphsByIndent,
+    analyzeNumberingPatterns, autoOrderedHeadings, removeExtraSpaces
   }
 };
 
@@ -1508,7 +1840,7 @@ module.exports = {
 })();
 
 // 内置中文使用说明，由 build.js 从 help-zh.md 内联注入（社区目录只发 3 文件也能查看）
-const HELP_ZH = "# 中文格式统一排版 · 使用说明\n\n一键规范化中文 Markdown 笔记：修复断行、按中文段首缩进自动分段、统一空行 / 列表 / 标题 / 表格、加中英间隔、识别章回标题、在「完」处插分页符。纯本地、离线可用，自动保护代码块与 YAML。\n\n---\n\n## 一、怎么启动？需要背快捷键吗？\n\n**不需要背快捷键**，有三种方式，任选其一：\n\n1. **状态栏按钮（最省事）**：打开任意一篇 Markdown 笔记，屏幕右下角有两个按钮：\n   - 「**一键排版**」：点一下把当前笔记一键规范化，可用 `Ctrl+Z` 一步撤销。\n   - 「**一键转出**」：**转出到 Word 前用**——点一下即把内容整理成可直接粘贴 Word 的富文本（含标题层级与首行缩进）并复制到剪贴板（不改原笔记），到 Word / WPS / 公众号直接 `Ctrl+V` 粘贴即可。\n   两个按钮都可在设置「四、其他」里单独开关，即时生效。\n2. **命令面板（推荐，功能最全）**：按 `Ctrl+P`（Mac 为 `Cmd+P`）打开命令面板，输入「一键规范化」或具体功能名（如「段首缩进」「章回」「Word」），回车执行。\n3. **快捷键（可选，自己绑）**：到「设置 → 快捷键」搜索 `zh-format-master` 或命令名，给常用命令绑快捷键。建议：\n   - 一键规范化当前笔记 → `Ctrl+Alt+F`\n   - 段首缩进两格 → `Ctrl+Alt+I`\n   - 一键整理并复制到 Word → `Ctrl+Alt+C`\n   - 查看本使用说明 → `Ctrl+Alt+H`\n\n> 所有命令都支持「有选区只处理选区、没选区处理全文」。\n\n---\n\n## 二、为什么还有黑体字和删除线？要先手动删 `**`、`~~` 吗？\n\n**不用手动删，也不该先删。**\n\n「一键规范化」是**排版整理**，会**保留** Markdown 语法（`#` 标题、`**粗体**`、`~~删除线~~`、`> 引用` 等），只整理断行、空行、列表、标题层级、表格对齐、中英间隔这些版式问题。所以笔记里出现黑体、删除线，是 Markdown 本身的正常样式，不是没清理干净。\n\n想去掉这些语法、得到纯文本时，用下面两条命令之一：\n\n| 命令 | 作用 | 是否改动原笔记 |\n| --- | --- | --- |\n| **去除所有 Markdown 语法（转为纯文本）** | 去掉 `**`、`~~`、`#`、`>`、`[]()` 等全部标记，留下纯文字 | 改（可用 `Ctrl+Z` 撤销） |\n| **一键整理并复制到 Word** | 先规范化，再按编号分派标题层级 + 段首缩进 + 去语法，直接复制富文本到剪贴板 | **不改**，可直接粘到 Word |\n\n`stripMarkdown` 已完整处理 `***`、`**`、`__`、`~~`、`==`、`*`、`_` 等行内语法，无需事先手工删除任何符号。\n\n---\n\n## 三、直接转贴到 Word / WPS / 公众号（导出保留缩进）\n\n本插件的改动全部**写进文本本身**，不依赖 Obsidian 的显示样式，所以复制粘贴到 Word 等处版式能带过去。\n\n**最省事：点状态栏「一键转出」按钮**——不改原笔记，一次把内容整理好并复制到剪贴板，到 Word / WPS / 公众号直接 `Ctrl+V`。「一键转出」按钮与「一键整理并复制为 Word 文本」命令**共用前 30 次免费额度**，仅在成功复制到剪贴板后计 1 次；超额后弹软锁提醒自愿付费，点「仍要继续」仍可使用，无硬封；额度与开关在设置「六、一键转出额度」里可调整。\n\n默认写入**富文本**（含 Word 标题样式与首行缩进）：`第一回` / `序章` / `尾声` / `番外` / `后记` → 标题 2、`一、` → 标题 3、`（一）` → 标题 4、`1.1` → 标题 5、`1.1.1` → 标题 6，按文中实际出现的编号粗细自动分派，可在 Word「导航窗格」看到层级、一键生成目录；正文用真正的「首行缩进 2 字符」。想改回纯文本，在设置「Word ↔ Markdown 往返」里关闭「一键转出为 Word 富文本」即可。\n\n**或用命令**：按 `Ctrl+P` → 执行「**一键整理并复制到 Word**」→ 粘贴，效果与按钮相同。\n\n> 剪贴板会同时放一份纯文本兜底，粘到公众号 / 记事本等只收纯文本的地方依然干净。层级分派只用于这次导出，不会改动原笔记、也不计入自动分段额度。\n>\n> 当前富文本覆盖：标题层级、段首缩进、加粗 / 删除线、代码块、分隔线、省略号、链接；列表、引用块、表格暂按普通文本导出。\n\n也可分三步：①「一键规范化当前笔记」→ ②「段首缩进两格」→ ③「提取无语法文本到剪贴板」→ 粘贴。\n\n> 从 Word / TXT 粘贴的文本若**每段开头有两个全角空格、段间没有空行**：直接点「一键排版」即可（内置「按中文段首缩进自动分段」默认开启，会补空行、不删缩进）；要分章再跑「章回 / 数字序号识别为标题」。\n\n> 注意：`---` 粘到 Word 只是一行分隔线，不是 Word 的强制分页符；真正的 PDF 强制分页请用 Obsidian「打印 / 导出 PDF」并配合「打印 / 导出 PDF 时在该分隔符后分页」选项。在 Word 里**不要**再设「首行缩进 2 字符」，否则会变成四格。\n\n---\n\n## 四、段首缩进两格\n\n命令「**段首缩进两格（正文写入全角空格，导出保留）**」往正文段落行首写入两个全角空格 `　　`（中文习惯的「每段空两格」），导出 / 转贴 Word 后仍保留。空行分段时只缩每段首行；一行一段的古籍 / 小说可在设置里打开「段首缩进逐行生效」。会自动跳过标题、列表、引用、表格、分割线、章回行、代码块、YAML、公式，重复执行不会叠加缩进。想撤销用「**去除段首缩进**」。\n\n> 与「设置 → 视觉排版 → 中文正文首行缩进 2 字符」的区别：后者只是 Obsidian 显示效果（`text-indent`），导出不带；要导出保留请用上面的文本层命令。\n\n---\n\n## 四·补、Word 里的多个 `*` / `~` 怎么处理？\n\nWord / doc 里的多个 `*` 或 `~` 有**两种用法**，粘进 Markdown 都会乱，本插件按位置区分处理：\n\n| 位置 / 用法 | 命令处理后 | 可逆性 | 转回 doc |\n| --- | --- | --- | --- |\n| 独占一行的装饰分隔行 `***` / `******` / `~~~~~~` / `* * *` | `<!-- 分隔线：*** -->`（源码可见、预览不显示） | 可逆 | 还原回原始符号 |\n| 表示省略：独占行恰好三个 `~~~`，或正文对话中孤立的连续多个 `*` / `~` | `……`（中文省略号，预览可见） | 不可逆 | `……` 与 `~~~` 等效，无需还原 |\n\n**三步用法**：\n\n1. **粘进 Obsidian 后先执行「Word 分隔线保护 / 省略号转换（***/~~~，转 MD 前）」**：\n   - 独占行的装饰分隔行 → 可逆 `<!-- 分隔线：*** -->` 标记，不再被误认成粗体 / 删除线 / 围栏。\n   - 独占行的恰好三个 `~~~`，以及**正文对话里孤立的连续多个 `*` / `~`**（如「他愣住了***半晌」「我~~~~记不清了」）→ 中文省略号 `……`，预览可见、永不被当围栏代码块（不可逆）。\n   - 成对的 `**粗体**`、`~~删除线~~`、`***粗斜体***` 等强调语法**保护不动**；单个 `*`/`~` 与带语言标记的真围栏代码块（如 `~~~python`）及其闭合行也不动。\n2. **编辑 / 整理照常进行**：一键规范化、去语法都不会破坏标记或省略号。\n3. **转回 Word / 文档前**：执行「还原 Word 分隔线标记」，或直接用「一键整理并复制到 Word」——设置里「去语法 / 复制 Word 时自动还原分隔线标记」默认开启，会把 `<!-- 分隔线：*** -->` 还原回原始 `***` / `~~~~~~`；而 `……` 原样保留即可，**转回 doc 时 `……` 与 `~~~` 等效（都表示省略），无需再还原成 `~~~`**。\n\n入口都在命令面板（搜「分隔线」或「省略号」）和设置页顶部的「Word ↔ Markdown 往返」分组里。处理与还原都可重复执行不会叠加，`Ctrl+Z` 可撤销。\n\n> 提醒：这一步需要**手动先点一次**（未纳入一键规范化流水线），否则裸 `~~~` 省略行仍可能被当围栏处理、或在一键转出时被删掉。\n\n---\n\n## 五、章回识别与完结分页（前 100 次免费）\n\n- 「**章回 / 数字序号识别为标题**」：把中文长文常见有序层级识别为下一级标题——「第X回 / 章 / 节 / 卷 / 讲 / 编 / 辑」「一、」「1、」「（一）」「（1）」「1.1」「2.3.1」「上卷 / 卷一」「脏腑经络先后病脉证第一」等；「序章 / 楔子 / 尾声 / 番外 / 后记 / 附录」等无编号章节名也识别；行首带全角空格缩进也能识别；第一个识别点之前的内容提升为上一级标题。年份括号 `（2023）`、小数加量词 `1.5 倍剂量`、有序列表 `1. 第一项` 等不会误判；要连「1. 标题」单级编号也识别，可在设置里打开「单级编号识别」开关（默认关）。\n- 「**在『完』等完结字处插入分页分隔符**」：遇到整行「完」「全文完」「完结」等（关键词可在设置里改）后插入 `---`。\n\n全文排版及其他所有功能**永久免费**；仅这两项自动分段功能每人前 100 次免费，「一键转出」另有独立的前 30 次免费额度（见「三」）。两项额度超额后都弹软锁提醒自愿付费，点「仍要继续」仍可使用、点「取消」不影响其他操作，无硬封。无联网、无遥测、无授权校验，计数只保存在本地。\n\n---\n\n## 六、保护机制与撤销\n\nYAML frontmatter、围栏代码块、行内代码、数学公式、链接都会自动保护，不会被规则误伤。所有对笔记的改写都可 `Ctrl+Z` 一步撤销；「一键规范化前自动备份原文到剪贴板」开关可额外留底。\n\n---\n\n## 七、常见问题\n\n| 问题 | 解答 |\n| --- | --- |\n| 点状态栏按钮没反应？ | 需先打开一篇 Markdown 笔记；确认「设置 → 第三方插件」已启用本插件、且未处于安全模式。 |\n| 一键规范化后仍有 `**`、`~~`？ | 这是正常的，规范化保留 Markdown 语法。要去语法见「二」。 |\n| 导出 Word 没有缩进 / 变成四格？ | 用「段首缩进两格」文本命令而非 CSS 首行缩进；Word 里别再设首行缩进 2 字符。 |\n| 误操作了怎么恢复？ | `Ctrl+Z` 一步撤销；跨会话后可用「去除段首缩进」或「备份当前笔记原文到剪贴板」兜底。 |\n| 想看完整说明？ | 本弹窗即是精简版；完整版见仓库 `使用说明.md`。 |\n";
+const HELP_ZH = "# Chinese format · 使用说明\n\n一键规范化中文 Markdown 笔记：修复断行、按中文段首缩进自动分段、统一空行 / 列表 / 标题 / 表格、加中英间隔、识别章回标题、在「完」处插分页符。纯本地、离线可用，自动保护代码块与 YAML。\n\n---\n\n## 一、怎么启动？需要背快捷键吗？\n\n**不需要背快捷键**，有三种方式，任选其一：\n\n1. **状态栏按钮（最省事）**：打开任意一篇 Markdown 笔记，屏幕右下角有两个按钮：\n   - 「**一键排版**」：点一下把当前笔记一键规范化，可用 `Ctrl+Z` 一步撤销。\n   - 「**一键转出**」：**转出到 Word 前用**——点一下即把内容整理成可直接粘贴 Word 的富文本（含标题层级与首行缩进）并复制到剪贴板（不改原笔记），到 Word / WPS / 公众号直接 `Ctrl+V` 粘贴即可。\n   两个按钮都可在设置「四、其他」里单独开关，即时生效。\n2. **命令面板（推荐，功能最全）**：按 `Ctrl+P`（Mac 为 `Cmd+P`）打开命令面板，输入「一键规范化」或具体功能名（如「段首缩进」「章回」「Word」），回车执行。\n3. **快捷键（可选，自己绑）**：到「设置 → 快捷键」搜索 `Chinese format` 或命令名，给常用命令绑快捷键。建议：\n   - 一键规范化当前笔记 → `Ctrl+Alt+F`\n   - 段首缩进两格 → `Ctrl+Alt+I`\n   - 一键整理并复制到 Word → `Ctrl+Alt+C`\n   - 查看本使用说明 → `Ctrl+Alt+H`\n\n> 所有命令都支持「有选区只处理选区、没选区处理全文」。\n\n---\n\n## 二、为什么还有黑体字和删除线？要先手动删 `**`、`~~` 吗？\n\n**不用手动删，也不该先删。**\n\n「一键规范化」是**排版整理**，会**保留** Markdown 语法（`#` 标题、`**粗体**`、`~~删除线~~`、`> 引用` 等），只整理断行、空行、列表、标题层级、表格对齐、中英间隔这些版式问题。所以笔记里出现黑体、删除线，是 Markdown 本身的正常样式，不是没清理干净。\n\n想去掉这些语法、得到纯文本时，用下面两条命令之一：\n\n| 命令 | 作用 | 是否改动原笔记 |\n| --- | --- | --- |\n| **去除所有 Markdown 语法（转为纯文本）** | 去掉 `**`、`~~`、`#`、`>`、`[]()` 等全部标记，留下纯文字 | 改（可用 `Ctrl+Z` 撤销） |\n| **一键整理并复制到 Word** | 先规范化，再按编号分派标题层级 + 段首缩进 + 去语法，直接复制富文本到剪贴板 | **不改**，可直接粘到 Word |\n\n`stripMarkdown` 已完整处理 `***`、`**`、`__`、`~~`、`==`、`*`、`_` 等行内语法，无需事先手工删除任何符号。\n\n---\n\n## 三、直接转贴到 Word / WPS / 公众号（导出保留缩进）\n\n本插件的改动全部**写进文本本身**，不依赖 Obsidian 的显示样式，所以复制粘贴到 Word 等处版式能带过去。\n\n**最省事：点状态栏「一键转出」按钮**——不改原笔记，一次把内容整理好并复制到剪贴板，到 Word / WPS / 公众号直接 `Ctrl+V`。「一键转出」按钮与「一键整理并复制为 Word 文本」命令**共用前 30 次免费额度**，仅在成功复制到剪贴板后计 1 次；超额后弹软锁提醒自愿付费，点「仍要继续」仍可使用，无硬封；额度与开关在设置「六、一键转出额度」里可调整。\n\n默认写入**富文本**（含 Word 标题样式与首行缩进）：`第一回` / `序章` / `尾声` / `番外` / `后记` → 标题 2、`一、` → 标题 3、`（一）` → 标题 4、`1.1` → 标题 5、`1.1.1` → 标题 6，按文中实际出现的编号粗细自动分派，可在 Word「导航窗格」看到层级、一键生成目录；正文用真正的「首行缩进 2 字符」。想改回纯文本，在设置「Word ↔ Markdown 往返」里关闭「一键转出为 Word 富文本」即可。\n\n**或用命令**：按 `Ctrl+P` → 执行「**一键整理并复制到 Word**」→ 粘贴，效果与按钮相同。\n\n> 剪贴板会同时放一份纯文本兜底，粘到公众号 / 记事本等只收纯文本的地方依然干净。层级分派只用于这次导出，不会改动原笔记、也不计入自动分段额度。\n>\n> 当前富文本覆盖：标题层级、段首缩进、加粗 / 删除线、代码块、分隔线、省略号、链接，以及**列表（含嵌套、有序 / 无序）、引用块（含 `> >` 嵌套）、表格（含对齐与行内样式）**。后三类默认开启并并入 30 次额度、不另计数；超额后软锁累计「仍要继续」3 次会自动暂停这三类（暂按普通文本导出），**一键转出本身仍可用**，在设置「六·补」可重新开启或调整次数上限。触发暂停时会弹「富文本块能力已自动暂停（降级提醒）」窗口：只暂停这三类、不硬封，**本次仍兑现完整富文本，从下一次转出开始才降级**；降级生效后的转出提示也会附一句重新开启的入口。\n\n也可分三步：①「一键规范化当前笔记」→ ②「段首缩进两格」→ ③「提取无语法文本到剪贴板」→ 粘贴。\n\n> 从 Word / TXT 粘贴的文本若**每段开头有两个全角空格、段间没有空行**：直接点「一键排版」即可（内置「按中文段首缩进自动分段」默认开启，会补空行、不删缩进）；要分章再跑「章回 / 数字序号识别为标题」。\n\n> 注意：`---` 粘到 Word 只是一行分隔线，不是 Word 的强制分页符；真正的 PDF 强制分页请用 Obsidian「打印 / 导出 PDF」并配合「打印 / 导出 PDF 时在该分隔符后分页」选项。在 Word 里**不要**再设「首行缩进 2 字符」，否则会变成四格。\n\n---\n\n## 四、段首缩进两格\n\n命令「**段首缩进两格（正文写入全角空格，导出保留）**」往正文段落行首写入两个全角空格 `　　`（中文习惯的「每段空两格」），导出 / 转贴 Word 后仍保留。空行分段时只缩每段首行；一行一段的古籍 / 小说可在设置里打开「段首缩进逐行生效」。会自动跳过标题、列表、引用、表格、分割线、章回行、代码块、YAML、公式，重复执行不会叠加缩进。想撤销用「**去除段首缩进**」。\n\n> 与「设置 → 视觉排版 → 中文正文首行缩进 2 字符」的区别：后者只是 Obsidian 显示效果（`text-indent`），导出不带；要导出保留请用上面的文本层命令。\n\n---\n\n## 四·补、Word 里的多个 `*` / `~` 怎么处理？\n\nWord / doc 里的多个 `*` 或 `~` 有**两种用法**，粘进 Markdown 都会乱，本插件按位置区分处理：\n\n| 位置 / 用法 | 命令处理后 | 可逆性 | 转回 doc |\n| --- | --- | --- | --- |\n| 独占一行的装饰分隔行 `***` / `******` / `~~~~~~` / `* * *` | `<!-- 分隔线：*** -->`（源码可见、预览不显示） | 可逆 | 还原回原始符号 |\n| 表示省略：独占行恰好三个 `~~~`，或正文对话中孤立的连续多个 `*` / `~` | `……`（中文省略号，预览可见） | 不可逆 | `……` 与 `~~~` 等效，无需还原 |\n\n**三步用法**：\n\n1. **粘进 Obsidian 后先执行「Word 分隔线保护 / 省略号转换（***/~~~，转 MD 前）」**：\n   - 独占行的装饰分隔行 → 可逆 `<!-- 分隔线：*** -->` 标记，不再被误认成粗体 / 删除线 / 围栏。\n   - 独占行的恰好三个 `~~~`，以及**正文对话里孤立的连续多个 `*` / `~`**（如「他愣住了***半晌」「我~~~~记不清了」）→ 中文省略号 `……`，预览可见、永不被当围栏代码块（不可逆）。\n   - 成对的 `**粗体**`、`~~删除线~~`、`***粗斜体***` 等强调语法**保护不动**；单个 `*`/`~` 与带语言标记的真围栏代码块（如 `~~~python`）及其闭合行也不动。\n2. **编辑 / 整理照常进行**：一键规范化、去语法都不会破坏标记或省略号。\n3. **转回 Word / 文档前**：执行「还原 Word 分隔线标记」，或直接用「一键整理并复制到 Word」——设置里「去语法 / 复制 Word 时自动还原分隔线标记」默认开启，会把 `<!-- 分隔线：*** -->` 还原回原始 `***` / `~~~~~~`；而 `……` 原样保留即可，**转回 doc 时 `……` 与 `~~~` 等效（都表示省略），无需再还原成 `~~~`**。\n\n入口都在命令面板（搜「分隔线」或「省略号」）和设置页顶部的「Word ↔ Markdown 往返」分组里。处理与还原都可重复执行不会叠加，`Ctrl+Z` 可撤销。\n\n> 提醒：这一步需要**手动先点一次**（未纳入一键规范化流水线），否则裸 `~~~` 省略行仍可能被当围栏处理、或在一键转出时被删掉。\n\n---\n\n## 四·补二、长文序号体检与空格清理（已并入「一键排版」）\n\n点「一键排版」时会自动做四件事，不必逐条手动执行：\n\n1. **扫描长文中的各种有序符号**：`第X回 / 章 / 节 / 卷`、`一、` / `1、`、`（一）` / `（1）`、`1.1` / `2.3.1`、`上卷` / `卷一`、`……第X`、`序章` / `尾声` 等，按编号体系归纳规律。\n2. **确认是段落序号**：当文中格式相对固定（某类序号重复出现、全文确认的段落序号不少于 2 处），并排除小数 + 量词 `1.5 倍剂量`、年份括号 `（2023）`、句末标点结尾等疑似正文的数字后，才认定为段落序号；偶发单处数字不会动。\n3. **做小标题**：按编号粗细分派连续的标题级别（默认从标题 2 起），第一个识别点之前的第一段短正文提升为上一级标题（如书名）。\n4. **后文首行缩进两格**：给序号 / 小标题之后的正文段落写入两个全角空格，粘到 Word 仍是真正的首行缩进。\n\n完成提示会给出「几类编号体系 / 几处段落序号」。这一步属于**全文排版、永久免费**，不计入「章回识别 / 完结分页」的 100 次额度；可在设置「二·补二」关闭，或把「同一编号体系至少重复几次」调大更保守。\n\n**空格口径**：一键排版默认清掉正文里多余的可见空格（中英 / 中数间隔、全角标点旁、行尾、行内连续半角空格），但**保留段首缩进两格**写入的两个全角空格、Markdown 结构必要空格与作者内容里汉字之间的单空格。想要「中英之间加空格」的老行为，可在设置「一、一键规范化启用的规则」打开「添加中英 / 中数间隔」并关掉「清理正文多余空格」。\n\n---\n\n## 五、章回识别与完结分页（前 100 次免费）\n\n- 「**章回 / 数字序号识别为标题**」：把中文长文常见有序层级识别为下一级标题——「第X回 / 章 / 节 / 卷 / 讲 / 编 / 辑」「一、」「1、」「（一）」「（1）」「1.1」「2.3.1」「上卷 / 卷一」「脏腑经络先后病脉证第一」等；「序章 / 楔子 / 尾声 / 番外 / 后记 / 附录」等无编号章节名也识别；行首带全角空格缩进也能识别；第一个识别点之前的内容提升为上一级标题。年份括号 `（2023）`、小数加量词 `1.5 倍剂量`、有序列表 `1. 第一项` 等不会误判；要连「1. 标题」单级编号也识别，可在设置里打开「单级编号识别」开关（默认关）。\n- 「**在『完』等完结字处插入分页分隔符**」：遇到整行「完」「全文完」「完结」等（关键词可在设置里改）后插入 `---`。\n\n全文排版及其他所有功能**永久免费**；仅这两项自动分段功能每人前 100 次免费，「一键转出」另有独立的前 30 次免费额度（见「三」）。两项额度超额后都弹软锁提醒自愿付费，点「仍要继续」仍可使用、点「取消」不影响其他操作，无硬封。列表 / 引用块 / 表格的富文本转换并入一键转出的 30 次额度、不另计数，超额软锁累计 3 次「仍要继续」后仅暂停这三类（不硬封）；暂停时弹降级提醒窗口说明「本次仍完整富文本、从下次开始降级」，之后每次转出的提示也会给出重新开启入口。无联网、无遥测、无授权校验，计数只保存在本地。\n\n---\n\n## 六、保护机制与撤销\n\nYAML frontmatter、围栏代码块、行内代码、数学公式、链接都会自动保护，不会被规则误伤。所有对笔记的改写都可 `Ctrl+Z` 一步撤销；「一键规范化前自动备份原文到剪贴板」开关可额外留底。\n\n---\n\n## 七、常见问题\n\n| 问题 | 解答 |\n| --- | --- |\n| 点状态栏按钮没反应？ | 需先打开一篇 Markdown 笔记；确认「设置 → 第三方插件」已启用本插件、且未处于安全模式。 |\n| 一键规范化后仍有 `**`、`~~`？ | 这是正常的，规范化保留 Markdown 语法。要去语法见「二」。 |\n| 导出 Word 没有缩进 / 变成四格？ | 用「段首缩进两格」文本命令而非 CSS 首行缩进；Word 里别再设首行缩进 2 字符。 |\n| 误操作了怎么恢复？ | `Ctrl+Z` 一步撤销；跨会话后可用「去除段首缩进」或「备份当前笔记原文到剪贴板」兜底。 |\n| 想看完整说明？ | 本弹窗即是精简版；完整版见仓库 `使用说明.md`。 |\n";
 // 支付宝收款码，由 build.js 从 donate-alipay.png 内联为 data URI（社区目录只发 3 文件也能显示）
 const DONATE_ALIPAY_URI = "data:image/png;base64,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";
 
@@ -1530,7 +1862,9 @@ const RULE_LABELS = {
   ensureFinalNewline: '末尾换行',
   detectChapterHeadings: '章回/序号转标题',
   insertEndMarkSeparator: '完结处插分页符',
-  indentParagraphs: '段首缩进两格'
+  indentParagraphs: '段首缩进两格',
+  autoOrderedHeadings: '长文序号体检 / 段落序号整理',
+  removeExtraSpaces: '清理正文多余空格'
 };
 
 class FormatMasterPlugin extends Plugin {
@@ -1578,7 +1912,7 @@ class FormatMasterPlugin extends Plugin {
         this.statusBarItem = this.addStatusBarItem();
         this.statusBarItem.addClass('format-master-status');
         this.statusBarItem.setText('一键排版');
-        this.statusBarItem.setAttribute('title', '中文格式统一排版：点击一键规范化当前笔记');
+        this.statusBarItem.setAttribute('title', 'Chinese format：点击一键规范化当前笔记');
         this.registerDomEvent(this.statusBarItem, 'click', () => {
           this.runWholeNoteFormat();
         });
@@ -1644,10 +1978,17 @@ class FormatMasterPlugin extends Plugin {
    */
   async allowExport() {
     if (!F.needsExportPaymentGate(this.settings)) return true;
-    return !!(await new Promise((resolve) => {
+    const confirmed = !!(await new Promise((resolve) => {
       const modal = new ExportPaywallModal(this.app, this.settings, resolve);
       modal.open();
     }));
+    if (confirmed) {
+      // 超额后每次点「仍要继续」累计一次；累计 3 次后自动关闭「列表/引用/表格富文本」，
+      // 一键转出本身仍可用（不硬封）。从本次之后的导出开始降级。
+      this.settings.exportPaywallContinueCount = (Number(this.settings.exportPaywallContinueCount) || 0) + 1;
+      await this.saveData(this.settings);
+    }
+    return confirmed;
   }
 
   /** 一键转出成功后计数 +1（仅在剪贴板写入成功时调用） */
@@ -1712,7 +2053,7 @@ class FormatMasterPlugin extends Plugin {
     if (!editor) return;
 
     const original = editor.getValue();
-    const { text, applied } = F.formatWholeText(original, this.settings);
+    const { text, applied, numbering } = F.formatWholeText(original, this.settings);
     if (text === original) {
       new Notice('格式已是规范状态，无需修改');
       return;
@@ -1732,7 +2073,13 @@ class FormatMasterPlugin extends Plugin {
     }
     this.replaceWholeEditor(editor, text);
     const names = applied.map((fn) => RULE_LABELS[fn] || fn).join('、');
-    new Notice('已规范化：' + names + '（Ctrl+Z 可撤销）');
+    // 序号体检报告摘要：让「先总结规律、再确认段落序号」的结果可见
+    const num = numbering;
+    const numInfo = num && num.stable
+      ? '；序号体检：' + num.families.length + ' 类编号体系 / ' + num.count +
+        ' 处段落序号，已转小标题并给后文首行缩进两格'
+      : '';
+    new Notice('已规范化：' + names + '（Ctrl+Z 可撤销）' + numInfo);
   }
 
   /**
@@ -1766,18 +2113,38 @@ class FormatMasterPlugin extends Plugin {
       new Notice('已取消本次转出（含自动分段）');
       return;
     }
+    // 超额软锁累计「仍要继续」3 次后自动关闭富文本块能力（不硬封，一键转出仍可用）。
+    // 先给用户明确的降级提醒，本次仍兑现完整富文本，从下一次导出开始降级为普通文本兜底。
+    let wordSettings = this.settings;
+    let justDowngraded = false;
+    if (F.shouldDisableRichBlocks(this.settings)) {
+      this.settings.exportRichBlocks = false;
+      await this.saveData(this.settings);
+      await new Promise((resolve) => {
+        const modal = new RichBlocksDowngradeModal(this.app, this.settings, resolve);
+        modal.open();
+      });
+      justDowngraded = true;
+      wordSettings = { ...this.settings, exportRichBlocks: true };
+    }
     const plain = F.runRule('stripMarkdown', formatted.text, this.settings);
     const scope = selection ? '已复制选中内容' : '已复制全文';
+    // 降级已生效后，每次富文本转出都附一句说明，避免用户误以为列表变平是排版出错
+    const degradeHint = justDowngraded
+      ? '（本次仍是完整富文本；从下次转出起列表 / 引用块 / 表格降级为普通文本，可在设置「六·补」重新开启）'
+      : (wordSettings.exportRichBlocks === false
+        ? '（列表 / 引用块 / 表格已按普通文本导出，可在设置「六·补」重新开启）'
+        : '');
     if (rich && typeof ClipboardItem !== 'undefined' && navigator.clipboard && navigator.clipboard.write) {
       try {
-        const html = F.buildWordHtml(formatted.text, this.settings);
+        const html = F.buildWordHtml(formatted.text, wordSettings);
         const item = new ClipboardItem({
           'text/html': new Blob([html], { type: 'text/html' }),
           'text/plain': new Blob([plain], { type: 'text/plain' })
         });
         await navigator.clipboard.write([item]);
         await this.countExport();
-        new Notice(scope + '为可粘贴 Word 的富文本（含标题层级与首行缩进，原笔记未改动）');
+        new Notice(scope + '为可粘贴 Word 的富文本（含标题层级与首行缩进，原笔记未改动）' + degradeHint);
         return;
       } catch (e) { /* 富文本写入失败则回退纯文本 */ }
     }
@@ -1852,6 +2219,7 @@ class FormatMasterPlugin extends Plugin {
       ['convert-english-punctuation', 'convertEnglishPunctuation', '英文标点转中文标点'],
       ['space-cjk-latin', 'spaceCjkLatin', '添加中英 / 中数间隔'],
       ['remove-space-around-cjk-punct', 'removeSpaceAroundCjkPunct', '清理全角标点旁多余空格'],
+      ['remove-extra-spaces', 'removeExtraSpaces', '清理正文多余空格（保留段首两格缩进）'],
       ['trim-trailing-spaces', 'trimTrailingSpaces', '去除行尾空格'],
       ['collapse-blank-lines', 'collapseBlankLines', '压缩连续空行'],
       ['blank-lines-around-blocks', 'blankLinesAroundBlocks', '块元素前后补空行'],
@@ -1859,6 +2227,7 @@ class FormatMasterPlugin extends Plugin {
       ['remove-all-blank-lines', 'removeAllBlankLines', '批量去除空行'],
       ['insert-blank-lines', 'insertBlankLines', '批量插入空行'],
       ['detect-chapter-headings', 'detectChapterHeadings', '章回 / 数字序号识别为标题'],
+      ['auto-ordered-headings', 'autoOrderedHeadings', '长文序号体检：确认段落序号 → 转小标题 → 后文缩进两格'],
       ['insert-end-mark-separator', 'insertEndMarkSeparator', '在「完」等完结字处插入分页分隔符'],
       ['indent-paragraphs', 'indentParagraphs', '段首缩进两格（正文写入全角空格，导出保留）'],
       ['remove-indent-paragraphs', 'removeIndentParagraphs', '去除段首缩进（按当前缩进字符）'],
@@ -1916,7 +2285,7 @@ class FormatMasterSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    containerEl.createEl('h2', { text: '中文格式统一排版 · 设置' });
+    containerEl.createEl('h2', { text: '一键排版 · 设置' });
     const intro = containerEl.createEl('p');
     intro.setText('一键规范化按安全顺序执行下方已开启的规则。YAML、代码块、行内代码、公式与链接会自动保护，所有改动均可用 Ctrl+Z 一步撤销。');
 
@@ -1997,6 +2366,9 @@ class FormatMasterSettingTab extends PluginSettingTab {
         this.plugin.settings.spaceAroundNumbers = v;
         await this.plugin.saveSettings();
       }));
+
+    const spaceDesc = containerEl.createEl('p');
+    spaceDesc.setText('「清理正文多余空格」默认开启：统一格式后清掉中英 / 中数间隔、全角标点旁、行尾与行内连续的可见空格，但保留「段首缩进两格」写入的两个全角空格和 Markdown 结构必要空格；若手动开启「添加中英 / 中数间隔」，其空格也会在后续被清掉。');
 
     new Setting(containerEl)
       .setName('保留行尾两个空格的硬换行')
@@ -2084,6 +2456,18 @@ class FormatMasterSettingTab extends PluginSettingTab {
       .addDropdown((d) => [1, 2, 3, 4, 5, 6].forEach((n) => d.addOption(String(n), '#'.repeat(n)))
         .setValue(String(this.plugin.settings.chapterLowerLevel)).onChange(async (v) => {
           this.plugin.settings.chapterLowerLevel = Number(v);
+          await this.plugin.saveSettings();
+        }));
+
+    containerEl.createEl('h3', { text: '二·补二、长文序号体检（已并入「一键排版」）' });
+    const numDesc = containerEl.createEl('p');
+    numDesc.setText('一键排版会自动扫描全文的各种有序符号（第X回 / 一、 / 1、 / （一） / （1） / 1.1 / 上卷 / ……第X / 序章 等），按编号体系归纳规律；当文中格式相对固定、并排除小数 + 量词、年份括号、句末标点等疑似正文的数字后，才确认它们是段落序号，转成小标题并给序号之后的正文段落首行缩进两格。属于全文排版、永久免费，不计入「章回识别 / 完结分页」的 100 次额度；状态栏提示会给出识别到的体系数与处数。');
+    new Setting(containerEl)
+      .setName('同一编号体系至少重复几次才算成体系')
+      .setDesc('默认 2：某类序号至少出现 2 次且全文确认的段落序号不少于 2 处才套用，避免偶发数字行被误判；调大更保守')
+      .addSlider((s) => s.setLimits(2, 6, 1).setValue(Number(this.plugin.settings.autoOrderedHeadingsMinCount) || 2)
+        .setDynamicTooltip().onChange(async (v) => {
+          this.plugin.settings.autoOrderedHeadingsMinCount = v;
           await this.plugin.saveSettings();
         }));
 
@@ -2246,13 +2630,43 @@ class FormatMasterSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
       }));
 
+    containerEl.createEl('h3', { text: '六·补、列表 / 引用块 / 表格转 Word 富文本' });
+    const richNote = containerEl.createEl('p');
+    richNote.setText(
+      '默认开启：一键转出时把列表、引用块、Markdown 表格转成真正的 Word 列表 / 引用 / 表格（含行内样式）。' +
+      '此能力并入上面的 30 次额度，不另计数；超额后软锁累计「仍要继续」 ' +
+      (Number(this.plugin.settings.exportRichBlocksReminderLimit) || 3) +
+      ' 次后自动暂停该能力（一键转出仍可用，仅列表等按普通文本导出），可在此重新开启。当前已提醒 ' +
+      (Number(this.plugin.settings.exportPaywallContinueCount) || 0) + ' 次。'
+    );
+    new Setting(containerEl)
+      .setName('导出列表 / 引用块 / 表格为 Word 富文本')
+      .setDesc('关闭则这些块按普通文本兜底；重新开启会清零「已提醒次数」。')
+      .addToggle((t) => t.setValue(this.plugin.settings.exportRichBlocks !== false).onChange(async (v) => {
+        this.plugin.settings.exportRichBlocks = v;
+        if (v) this.plugin.settings.exportPaywallContinueCount = 0;
+        await this.plugin.saveSettings();
+        this.display();
+      }));
+    new Setting(containerEl)
+      .setName('软提醒次数上限')
+      .setDesc('默认 3：超额后点「仍要继续」累计到该次数，自动暂停上面的富文本块能力。')
+      .addText((t) => t.setValue(String(this.plugin.settings.exportRichBlocksReminderLimit)).onChange(async (v) => {
+        const n = parseInt(v, 10);
+        this.plugin.settings.exportRichBlocksReminderLimit = isNaN(n) || n < 0 ? 3 : n;
+        await this.plugin.saveSettings();
+        this.display();
+      }));
+
     new Setting(containerEl)
       .addButton((b) => b.setButtonText('恢复默认设置').onClick(async () => {
         const usage = Number(this.plugin.settings.autoSegmentUsage) || 0;
         const exportUsage = Number(this.plugin.settings.exportUsage) || 0;
+        const continueCount = Number(this.plugin.settings.exportPaywallContinueCount) || 0;
         this.plugin.settings = F.mergeSettings({});
         this.plugin.settings.autoSegmentUsage = usage;
         this.plugin.settings.exportUsage = exportUsage;
+        this.plugin.settings.exportPaywallContinueCount = continueCount;
         await this.plugin.saveSettings();
         this.display();
         new Notice('已恢复默认设置（自动分段与一键转出的使用次数均保留）');
@@ -2360,6 +2774,56 @@ class ExportPaywallModal extends Modal {
     new Setting(contentEl)
       .addButton((b) => b.setButtonText('仍要继续').setCta().onClick(() => this.settle(true)))
       .addButton((b) => b.setButtonText('取消').onClick(() => this.settle(false)));
+  }
+
+  onClose() {
+    this.contentEl.empty();
+    if (!this.settled) {
+      this.settled = true;
+      this.onDecision(false);
+    }
+  }
+}
+
+/**
+ * 富文本块能力降级提醒（v1.5.14）：
+ * 超额软锁累计「仍要继续」达到上限后自动暂停「列表 / 引用块 / 表格 → Word 富文本」，
+ * 只降级这三类、不硬封一键转出；本次仍兑现完整富文本，从下一次转出开始降级。
+ * 属于告知型提醒，不要求再次付费或确认，点「知道了」即继续本次转出。
+ */
+class RichBlocksDowngradeModal extends Modal {
+  constructor(app, settings, onDecision) {
+    super(app);
+    this.settings = settings;
+    this.onDecision = onDecision;
+    this.settled = false;
+  }
+
+  settle(value) {
+    if (this.settled) return;
+    this.settled = true;
+    this.close();
+    this.onDecision(value);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    const limit = Math.max(0, Number(this.settings.exportRichBlocksReminderLimit) || 0);
+    contentEl.createEl('h2', { text: '富文本块能力已自动暂停（降级提醒）' });
+    contentEl.createEl('p', {
+      text: '超额后累计 ' + limit + ' 次「仍要继续」，现已自动暂停「列表 / 引用块 / 表格 → Word 富文本」这三类能力，暂按普通文本导出。'
+    });
+    contentEl.createEl('p', {
+      text: '一键转出本身仍可用，不硬封；全文排版及其他所有功能永久免费，也不会新增收费点。'
+    });
+    contentEl.createEl('p', {
+      text: '本次仍兑现完整富文本（列表 / 引用块 / 表格照常转为真正的 Word 富文本），从下一次转出开始才降级为普通文本。'
+    });
+    contentEl.createEl('p', {
+      text: '如需继续保留这三类富文本，可在「设置 → 六·补、列表 / 引用块 / 表格转 Word 富文本」重新开启（会清零已提醒次数），或调整次数上限。'
+    });
+    new Setting(contentEl)
+      .addButton((b) => b.setButtonText('知道了').setCta().onClick(() => this.settle(true)));
   }
 
   onClose() {

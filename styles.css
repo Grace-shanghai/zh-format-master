@@ -1,4 +1,4 @@
-/* 中文格式统一排版 · 可选的渲染层排版样式（仅在插件设置开启时生效） */
+/* Chinese format · 可选的渲染层排版样式（仅在插件设置开启时生效） */
 
 .format-master-styles .markdown-preview-view {
   --p-spacing: var(--fm-p-spacing, 1.15em);
