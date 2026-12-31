@@ -1,4 +1,4 @@
-/* Chinese format · 可选的渲染层排版样式（仅在插件设置开启时生效） */
+/* Chinese Format · 可选的渲染层排版样式（仅在插件设置开启时生效） */
 
 .format-master-styles .markdown-preview-view {
   --p-spacing: var(--fm-p-spacing, 1.15em);
@@ -37,6 +37,118 @@
   margin: 0 auto;
   border-radius: 8px;
   background: #ffffff;
+}
+
+/* ===== 格式工具栏：类 Word 顶部工具栏风格 =====
+   全部颜色取 Obsidian 主题变量，自动适配明暗主题；tiny = 仅图标，窄视口自动收缩。 */
+.zh-format-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 4px 8px;
+  background: var(--background-secondary, var(--background-primary));
+  border-bottom: 1px solid var(--background-modifier-border);
+  user-select: none;
+}
+
+.zh-format-toolbar[data-position="top"] {
+  position: relative;
+  z-index: 1;
+}
+
+.zh-format-toolbar.is-floating {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  z-index: 100;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.14);
+}
+
+.zh-format-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--radius-s, 4px);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller, 12px);
+  box-shadow: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.zh-format-tool-btn:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.zh-format-tool-btn:active {
+  background: var(--background-modifier-active-hover);
+}
+
+.zh-format-tool-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+}
+
+.zh-format-tool-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.zh-format-tool-btn.is-primary {
+  color: var(--interactive-accent);
+  font-weight: 600;
+}
+
+.zh-format-tool-btn.is-primary:hover {
+  background: var(--interactive-accent-hover);
+  color: var(--text-on-accent, #fff);
+}
+
+/* 两个主按钮与其余命令之间加一道细分隔线 */
+.zh-format-tool-btn.is-primary + .zh-format-tool-btn:not(.is-primary)::before {
+  content: '';
+  display: block;
+  width: 1px;
+  height: 16px;
+  margin: 0 6px 0 2px;
+  background: var(--background-modifier-border);
+}
+
+/* tiny 样式：仅图标，名称交给悬停提示 */
+.zh-format-toolbar.is-tiny .zh-format-tool-label {
+  display: none;
+}
+
+.zh-format-toolbar.is-tiny .zh-format-tool-btn {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+}
+
+/* 窄视口自适应收缩按钮宽度，避免工具栏换行遮挡正文 */
+@media (max-width: 760px) {
+  .zh-format-toolbar { gap: 0; padding: 3px 4px; }
+  .zh-format-toolbar .zh-format-tool-label { display: none; }
+  .zh-format-toolbar .zh-format-tool-btn { width: 26px; padding: 0; justify-content: center; }
+}
+
+@media print {
+  .zh-format-toolbar { display: none !important; }
 }
 
 /* 完结分隔符：打印 / 导出 PDF 时在水平线后强制分页（仅在设置开启时生效） */
