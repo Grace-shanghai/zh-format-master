@@ -1886,6 +1886,131 @@ function formatWholeText(text, settings) {
 }
 
 /* ============================================================
+ * 1.6 原子化重排（一键排版 / 一键转出使用）
+ * ------------------------------------------------------------
+ * 在现有规则完成结构整理后，再做一层“原子化”：
+ * - 普通段落内部的软/硬换行全部去掉，只保留段落块边界；
+ * - 成对强调用内部哨兵保护，孤立/装饰性的多重 *、~ 转成……；
+ * - 对话双引号 ASCII "..." 转中文成对引号；
+ * - 标题、列表、引用、表格、代码、公式、图片等结构块保持不动；
+ * - 最后统一加段首缩进。
+ * 段落/标题的真实换行由块结构保留，不在文字里留下可见的多余回车。
+ * ============================================================ */
+
+/**
+ * 1.6 预处理的 * / ~ 规则：
+ * - 独立成行的 *** / ~~~ / * * * 等装饰行 → ……（~~~ 不再当作代码围栏）；
+ * - 成对强调（**重点** / ~~删除~~ / ***粗斜***）原样保留；
+ * - 行内孤立的连续多个 * / ~ → ……；
+ * - 真正的 ``` / ~~~lang 围栏代码块内部不动。
+ */
+function atomicNormalizeEmphasisRuns(text) {
+  return withCleanLineEndings(text, (source) => {
+    const lines = source.split('\n');
+    const out = [];
+    let fence = null;
+    for (const line of lines) {
+      if (fence) {
+        out.push(line);
+        const close = new RegExp('^[ \\t]{0,3}' + fence.ch + '{' + fence.len + ',}[ \\t]*$');
+        if (close.test(line)) fence = null;
+        continue;
+      }
+      const trimmed = line.trim();
+      if (/^(?:\*[ \t]*){3,}$/.test(trimmed) || /^(?:~[ \t]*){3,}$/.test(trimmed)) {
+        out.push(line.replace(/^([ \t]*).*$/, '$1……'));
+        continue;
+      }
+      const open = line.match(/^[ \t]{0,3}(`{3,}|~{3,})(.*)$/);
+      if (open) {
+        fence = { ch: open[1][0], len: open[1].length };
+        out.push(line);
+        continue;
+      }
+      out.push(line);
+    }
+    const p = protectFragments(out.join('\n'));
+    const converted = p.text.split('\n').map((line) => convertInlineEllipsis(line)).join('\n');
+    return p.restore(converted);
+  });
+}
+
+/** ASCII 双引号成对转中文引号；已有的中文引号和历史引号标记不动 */
+function normalizeChineseDoubleQuotes(text) {
+  return text.replace(/"([^"\n]*)"/g, '“$1”');
+}
+
+/** 1.6 原子化时：整行装饰性星号/波浪号、行内孤立连续符号 → ……；成对强调不动 */
+function atomicInlineText(text) {
+  if (!text) return text;
+  const trimmed = text.trim();
+  if (/^(?:\*[ \t]*){3,}$/.test(trimmed) || /^(?:~[ \t]*){3,}$/.test(trimmed)) return '……';
+  return normalizeChineseDoubleQuotes(convertInlineEllipsis(text));
+}
+
+/** 1.6：判断一行是否应作为结构块保留（不参与段落合并） */
+function atomicStructuralLine(line) {
+  if (line.trim() === '') return true;
+  if (BLOCK_TOKEN_LINE_RE.test(line) || INLINE_TOKEN_ONLY_LINE_RE.test(line)) return true;
+  if (STRUCTURAL_LINE.test(line)) return true;
+  // 保留 --- / ___ 装饰分隔线；*** / ~~~ 按用户新规则转省略号，因此不在这里保护
+  if (/^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(line)) return true;
+  return false;
+}
+
+/** 合并一个普通段落块内的软/硬换行（保留块边界；英文词间补空格） */
+function joinAtomicParagraph(lines) {
+  let out = '';
+  for (const raw of lines) {
+    const line = raw.replace(/^[ \t\u3000]+/, '');
+    if (line === '') continue;
+    if (!out) { out = line; continue; }
+    const a = out.slice(-1);
+    const b = line.slice(0, 1);
+    const joinSpace = /[A-Za-z0-9]/.test(a) && /[A-Za-z0-9]/.test(b) ? ' ' : '';
+    out += joinSpace + line;
+  }
+  return out;
+}
+
+/** 1.6 原子化重排：段落内去回车 → 处理 * / ~ 与引号 → 最后统一首行缩进 */
+function atomicReflow(text, cfg) {
+  return withCleanLineEndings(text, (source) => {
+    const p = protectFragments(source);
+    const blocks = p.text.split(/\n[ \t]*\n+/);
+    const rebuilt = [];
+    for (const block of blocks) {
+      if (block.trim() === '') continue;
+      const lines = block.split('\n');
+      const structural = lines.some(atomicStructuralLine);
+      if (!structural) {
+        rebuilt.push(atomicInlineText(joinAtomicParagraph(lines)));
+      } else {
+        rebuilt.push(lines.map((line) => {
+          if (BLOCK_TOKEN_LINE_RE.test(line) || INLINE_TOKEN_ONLY_LINE_RE.test(line)) return line;
+          return atomicInlineText(line);
+        }).join('\n'));
+      }
+    }
+    let out = rebuilt.join('\n\n');
+    if (cfg.rules.indentParagraphs) out = indentParagraphs(out, cfg);
+    out = ensureFinalNewline(out);
+    return p.restore(out);
+  });
+}
+
+/** 一键规范化 1.6：旧规则全部保留，再走原子化重排 */
+function formatAtomicText(text, settings) {
+  const cfg = mergeSettings(settings);
+  const pre = atomicNormalizeEmphasisRuns(text);
+  const base = formatWholeText(pre, settings);
+  const after = atomicReflow(base.text, cfg);
+  const applied = base.applied.slice();
+  if (after !== text && !applied.includes('atomicReflow')) applied.push('atomicReflow');
+  return { text: after, applied, numbering: base.numbering };
+}
+
+/* ============================================================
  * 五、一键转出 Word：转出前源文整理 + 富文本 HTML
  * ============================================================ */
 
@@ -2359,6 +2484,7 @@ module.exports = {
   protectFragments,
   runRule,
   formatWholeText,
+  formatAtomicText,
   prepareExportSource,
   buildWordHtml,
   escapeHtml,
@@ -2389,6 +2515,8 @@ module.exports = {
     protectWordSeparators, restoreWordSeparators,
     normalizeIndentChars, findTableLineIndexes, splitParagraphsByIndent,
     analyzeNumberingPatterns, autoOrderedHeadings, removeExtraSpaces,
-    parseOrderedNumber, renderOrderedNumber, inferFamilyLevels, buildNormalizationPlan, cnNumberToInt, intToCn
+    parseOrderedNumber, renderOrderedNumber, inferFamilyLevels, buildNormalizationPlan, cnNumberToInt, intToCn,
+    atomicReflow, atomicInlineText, normalizeChineseDoubleQuotes, atomicStructuralLine, joinAtomicParagraph,
+    atomicNormalizeEmphasisRuns
   }
 };
